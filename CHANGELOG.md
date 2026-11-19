@@ -20,6 +20,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   latest available twine (6.2.0) rejects, so `uv build` + `twine check`
   was failing on every current PR (the unpinned build resolves hatchling
   1.33.0). Relax the pin once twine supports metadata 2.5.
+- **Default values are now validated** - msgspec applies struct defaults
+  directly (bypassing `dec_hook`), so invalid defaults like
+  `email: EmailStr = "not-an-email"` or `port: PositiveInt = -10` were
+  silently accepted. Defaults for custom types and `Meta`-constrained
+  scalars are now validated/coerced at settings-class creation time.
+- **`model_dump_json()` no longer fails for custom-typed fields** - the
+  output encoder now uses `enc_hook`, so fields holding real `EmailStr`,
+  `HttpUrl`, `ByteSize`, etc. values can be serialized. `SecretStr` values
+  are masked in the output.
+- **kwargs with already-validated instances no longer fail** - the internal
+  encoder now uses an input `enc_hook`, so `AppSettings(email=EmailStr(...))`
+  round-trips correctly. `SecretStr` instances keep their real value on
+  input (masking only applies to output serialization).
+- **`ConStr` works as a field annotation** - a bare `ConStr` field no longer
+  raises `NotImplementedError` in `dec_hook` (it behaves as an unconstrained
+  `str`). For declarative constraints, use
+  `Annotated[str, msgspec.Meta(min_length=..., pattern=...)]`.
+- **`schema()` works with custom types** - a `schema_hook` is now provided,
+  mapping custom types to JSON Schema (`EmailStr` → `format: email`,
+  `HttpUrl` → `format: uri`, `ByteSize` → `integer, minimum: 0`, etc.).
+- Added regression tests covering the above (21 new tests, 251 total)
 
 ## [0.5.1] - 2026-03-22
 
