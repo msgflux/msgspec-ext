@@ -37,7 +37,7 @@ from msgspec_ext.types import (
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
     """Remove relevant env vars so tests are deterministic."""
-    for var in ("EMAIL", "KEY", "SIZE", "NOME", "URL", "N"):
+    for var in ("EMAIL", "EMAILS", "KEY", "SIZE", "NOME", "URL", "N", "D"):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -247,6 +247,167 @@ class TestSchema:
             if defn.get("title") == title and "properties" in defn:
                 return defn["properties"]
         return schema.get("$defs", {}).get(title, {}).get("properties", {})
+
+
+# ==============================================================================
+# Collection Default Validation
+# ==============================================================================
+
+
+class TestCollectionDefaultValidation:
+    """Defaults for collections with validating element types must be
+    validated element-by-element (msgspec applies struct defaults directly,
+    bypassing ``dec_hook``)."""
+
+    def test_list_invalid_element_rejected(self):
+        class AppSettings(BaseSettings):
+            emails: list[EmailStr] = ["a@b.com", "not-an-email"]
+
+        with pytest.raises(ValueError, match="Invalid default value.*'emails'"):
+            AppSettings()
+
+    def test_list_valid_default_coerced_to_custom_type(self):
+        class AppSettings(BaseSettings):
+            emails: list[EmailStr] = ["a@b.com", "c@d.org"]
+
+        s = AppSettings()
+        assert isinstance(s.emails, list)
+        assert all(isinstance(e, EmailStr) for e in s.emails)
+        assert s.emails == ["a@b.com", "c@d.org"]
+
+    def test_dict_invalid_constrained_value_rejected(self):
+        class AppSettings(BaseSettings):
+            limits: dict[str, PositiveInt] = {"a": 1, "b": -5}
+
+        with pytest.raises(ValueError, match="Invalid default value.*'limits'"):
+            AppSettings()
+
+    def test_dict_valid_constrained_default(self):
+        class AppSettings(BaseSettings):
+            limits: dict[str, PositiveInt] = {"a": 1, "b": 2}
+
+        s = AppSettings()
+        assert s.limits == {"a": 1, "b": 2}
+
+    def test_set_bytesize_default(self):
+        class AppSettings(BaseSettings):
+            sizes: set[ByteSize] = {"1KB", "2KB"}
+
+        s = AppSettings()
+        assert s.sizes == {1000, 2000}
+        assert all(isinstance(x, ByteSize) for x in s.sizes)
+
+    def test_tuple_variadic_email_default(self):
+        class AppSettings(BaseSettings):
+            emails: tuple[EmailStr, ...] = ("a@b.com",)
+
+        s = AppSettings()
+        assert isinstance(s.emails, tuple)
+        assert isinstance(s.emails[0], EmailStr)
+
+    def test_tuple_invalid_element_rejected(self):
+        class AppSettings(BaseSettings):
+            emails: tuple[EmailStr, ...] = ("a@b.com", "bad")
+
+        with pytest.raises(ValueError, match="Invalid default value.*'emails'"):
+            AppSettings()
+
+    def test_nested_list_invalid_rejected(self):
+        class AppSettings(BaseSettings):
+            matrix: list[list[PositiveInt]] = [[1, 2], [3, -4]]
+
+        with pytest.raises(ValueError, match="Invalid default value.*'matrix'"):
+            AppSettings()
+
+    def test_annotated_collection_constraint_rejected(self):
+        """Collection-level Meta constraints (e.g. max_length) are enforced."""
+
+        class AppSettings(BaseSettings):
+            emails: Annotated[list[EmailStr], msgspec.Meta(max_length=2)] = [
+                "a@b.com",
+                "c@d.org",
+                "e@f.org",
+            ]
+
+        with pytest.raises(ValueError, match="Invalid default value.*'emails'"):
+            AppSettings()
+
+    def test_annotated_collection_valid(self):
+        class AppSettings(BaseSettings):
+            emails: Annotated[list[EmailStr], msgspec.Meta(max_length=2)] = [
+                "a@b.com",
+                "c@d.org",
+            ]
+
+        s = AppSettings()
+        assert len(s.emails) == 2
+        assert all(isinstance(e, EmailStr) for e in s.emails)
+
+    def test_list_of_instances_round_trip(self):
+        """Defaults holding already-validated instances are re-validated."""
+
+        class AppSettings(BaseSettings):
+            emails: list[EmailStr] = [EmailStr("a@b.com")]
+
+        s = AppSettings()
+        assert isinstance(s.emails[0], EmailStr)
+        assert s.emails[0] == "a@b.com"
+
+    def test_plain_mutable_default_not_shared(self):
+        """Mutable defaults must not be shared between instances."""
+
+        class AppSettings(BaseSettings):
+            tags: list[str] = ["x", "y"]
+
+        s1 = AppSettings()
+        s2 = AppSettings()
+        assert s1.tags == ["x", "y"]
+        assert s1.tags is not s2.tags
+
+        s1.tags.append("z")
+        assert "z" not in s2.tags
+        assert AppSettings().tags == ["x", "y"]
+
+    def test_user_provided_default_factory_passes_through(self):
+        """Users may opt out with their own msgspec.field(default_factory)."""
+
+        class AppSettings(BaseSettings):
+            tags: list[str] = msgspec.field(default_factory=lambda: ["custom"])
+
+        s = AppSettings()
+        assert s.tags == ["custom"]
+
+    def test_validated_mutable_default_copied_per_instance(self):
+        """Validated custom-typed mutable defaults are also isolated."""
+
+        class AppSettings(BaseSettings):
+            emails: list[EmailStr] = ["a@b.com"]
+
+        s1 = AppSettings()
+        s2 = AppSettings()
+        assert isinstance(s1.emails[0], EmailStr)
+        assert s1.emails is not s2.emails
+
+        s1.emails.append(EmailStr("mutated@exemplo.com"))
+        assert len(s2.emails) == 1
+
+    def test_optional_collection_none_default(self):
+        class AppSettings(BaseSettings):
+            emails: list[EmailStr] | None = None
+
+        s = AppSettings()
+        assert s.emails is None
+
+    def test_env_values_still_override_validated_default(self, monkeypatch):
+        """Defaults validation must not break env-var override behavior."""
+
+        class AppSettings(BaseSettings):
+            emails: list[EmailStr] = ["default@exemplo.com"]
+
+        monkeypatch.setenv("EMAILS", '["env1@exemplo.com", "env2@exemplo.com"]')
+        s = AppSettings()
+        assert all(isinstance(e, EmailStr) for e in s.emails)
+        assert s.emails == ["env1@exemplo.com", "env2@exemplo.com"]
 
 
 # ==============================================================================

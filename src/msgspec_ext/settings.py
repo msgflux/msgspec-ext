@@ -208,6 +208,72 @@ def _enc_hook(obj: Any) -> Any:
 # Note: SecretStr values are masked in the output (pydantic-like behavior).
 _output_encoder = msgspec.json.Encoder(enc_hook=_enc_hook)
 
+# Shared input encoder: preserves the real value of custom-type instances
+# (including SecretStr) when re-encoding values for validation round-trips.
+_input_encoder = msgspec.json.Encoder(enc_hook=_input_enc_hook)
+
+
+def _needs_validation(field_type: Any) -> bool:
+    """Check whether a type tree contains validation that msgspec skips.
+
+    Returns True if the annotation contains a custom validating type or
+    a ``msgspec.Meta`` constraint anywhere in the tree (i.e. the value
+    needs to pass through ``dec_hook``/constraint validation).
+    """
+    if isinstance(field_type, type):
+        return field_type in _VALIDATING_TYPES
+    origin = get_origin(field_type)
+    if origin is None:
+        return False
+    if origin is Annotated:
+        args = get_args(field_type)
+        if any(isinstance(arg, msgspec.Meta) for arg in args[1:]):
+            return True
+        return _needs_validation(args[0])
+    if origin is Union or origin is types.UnionType:
+        return any(_needs_validation(arg) for arg in get_args(field_type))
+    # Generic aliases (list[X], dict[K, V], set[X], tuple, ...)
+    return any(_needs_validation(arg) for arg in get_args(field_type))
+
+
+def _decode_collection_default(
+    field_name: str, field_type: Any, default_value: Any
+) -> Any:
+    """Validate a collection default through the standard decode pipeline.
+
+    Defaults for collection fields (``list``/``set``/``frozenset``/``tuple``/
+    ``dict``) whose element types carry validation (custom types or ``Meta``
+    constraints) are round-tripped through ``msgspec.json`` with the same
+    ``dec_hook`` used for env/kwargs values, so every element is validated
+    exactly like a runtime-provided value.
+
+    Returns the original default unchanged when no element validation is
+    needed (avoids needless copies/identity changes for plain collections).
+    """
+    if not _needs_validation(field_type):
+        return default_value
+    try:
+        encoded = _input_encoder.encode(default_value)
+        return msgspec.json.decode(encoded, type=field_type, dec_hook=_dec_hook)
+    except (msgspec.ValidationError, msgspec.EncodeError) as e:
+        raise ValueError(f"Invalid default value for field {field_name!r}: {e}") from e
+
+
+def _make_default_factory(default_value: Any) -> Any:
+    """Build a ``msgspec.field(default_factory=...)`` for a mutable default.
+
+    msgspec rejects non-empty mutable collection defaults as unsafe (they
+    would be shared across instances). Since the value has already been
+    validated by ``_validate_default_value``, each instantiation just needs
+    its own shallow copy — the elements themselves are immutable
+    (``str``/``int`` subclasses or scalars).
+    """
+    if isinstance(default_value, list):
+        return msgspec.field(default_factory=lambda: list(default_value))
+    if isinstance(default_value, set):
+        return msgspec.field(default_factory=lambda: set(default_value))
+    return msgspec.field(default_factory=lambda: dict(default_value))
+
 
 def _check_meta_constraints(field_name: str, field_type: Any, value: Any) -> None:
     """Enforce ``msgspec.Meta`` constraints on a scalar default value.
@@ -344,6 +410,11 @@ class BaseSettings:
                 default_value = cls._validate_default_value(
                     field_name, resolved_type, default_value
                 )
+                # msgspec rejects non-empty mutable collection defaults as
+                # unsafe (shared between instances); wrap them in a
+                # default_factory that copies the already-validated value
+                if isinstance(default_value, (list, set, dict)):
+                    default_value = _make_default_factory(default_value)
                 # Field with default: (name, type, default) - goes to optional
                 optional_fields.append((field_name, resolved_type, default_value))
             else:
@@ -376,9 +447,11 @@ class BaseSettings:
         ``dec_hook``, so an invalid default (e.g.
         ``email: EmailStr = "not-an-email"``) would otherwise be accepted
         silently as a plain ``str``. This runs defaults through the custom
-        type's constructor (which validates in ``__new__``) and enforces
-        ``Meta`` constraints on scalar defaults, failing fast at struct
-        creation time.
+        type's constructor (which validates in ``__new__``), enforces
+        ``Meta`` constraints on scalar defaults, and round-trips collection
+        defaults (``list``/``set``/``tuple``/``dict``) with validating
+        element types through the standard decode pipeline — failing fast at
+        struct creation time.
 
         Args:
             field_name: Name of the field (used in error messages)
@@ -419,6 +492,12 @@ class BaseSettings:
         # constraints via a one-shot encode/decode round-trip
         if origin is Annotated and isinstance(default_value, (bool, int, float, str)):
             _check_meta_constraints(field_name, field_type, default_value)
+
+        # Collections (list/set/frozenset/tuple/dict) with validating element
+        # types: round-trip through the same decode pipeline used for
+        # env/kwargs values so every element is validated
+        if isinstance(default_value, (list, set, frozenset, tuple, dict)):
+            return _decode_collection_default(field_name, field_type, default_value)
 
         return default_value
 

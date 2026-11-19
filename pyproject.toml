@@ -139,6 +139,7 @@ ban-relative-imports = "all"
   "PLR0912",
   "PLR0915",
   "PLR2004",
+  "RUF012",
   "S101",
   "S104",
   "S105",
