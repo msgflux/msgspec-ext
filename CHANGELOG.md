@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Dropped Python 3.10 support** - Python 3.10 reached end-of-life in
+  October 2026 and no longer receives security fixes. The minimum supported
+  version is now Python 3.11 (`requires-python = ">=3.11"`), the CI matrix
+  runs 3.11/3.12/3.13, and the `typing-extensions` and `exceptiongroup`
+  backport dependencies have been dropped from the lock file.
+
 ## [0.5.1] - 2026-03-22
 
 ### Added

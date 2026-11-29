@@ -150,7 +150,7 @@ Please resolve conflicts first.
 ```
 ❌ Cannot merge: The following checks failed:
 - ❌ Ruff Lint & Format
-- ❌ Test Python 3.10
+- ❌ Test Python 3.11
 Please fix the issues and try again.
 ```
 **Solution**: Fix errors and push again.
