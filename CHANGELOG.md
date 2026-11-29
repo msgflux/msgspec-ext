@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-29
+
 ### Changed
 - **Dropped Python 3.10 support** - Python 3.10 reached end-of-life in
   October 2026 and no longer receives security fixes. The minimum supported
