@@ -10,6 +10,7 @@ from msgspec_ext.fast_dotenv import load_dotenv
 from msgspec_ext.types import (
     AnyUrl,
     ByteSize,
+    ConStr,
     DirectoryPath,
     EmailStr,
     FilePath,
@@ -27,6 +28,29 @@ from msgspec_ext.types import (
 )
 
 __all__ = ["BaseSettings", "SettingsConfigDict"]
+
+# All custom validating types from msgspec_ext.types. Defaults for fields
+# annotated with these types must be coerced/validated explicitly, since
+# msgspec applies struct defaults directly (bypassing ``dec_hook``).
+_VALIDATING_TYPES = (
+    AnyUrl,
+    ByteSize,
+    ConStr,
+    DirectoryPath,
+    EmailStr,
+    FilePath,
+    FutureDate,
+    HttpUrl,
+    IPv4Address,
+    IPv6Address,
+    IPvAnyAddress,
+    MacAddress,
+    PastDate,
+    PaymentCardNumber,
+    PostgresDsn,
+    RedisDsn,
+    SecretStr,
+)
 
 
 def _dec_hook(typ: type, obj: Any) -> Any:
@@ -46,19 +70,20 @@ def _dec_hook(typ: type, obj: Any) -> Any:
     """
     # Handle our custom string types
     custom_types = (
-        EmailStr,
-        HttpUrl,
         AnyUrl,
-        SecretStr,
-        PostgresDsn,
-        RedisDsn,
-        PaymentCardNumber,
-        FilePath,
+        ConStr,
         DirectoryPath,
+        EmailStr,
+        FilePath,
+        HttpUrl,
         IPv4Address,
         IPv6Address,
         IPvAnyAddress,
         MacAddress,
+        PaymentCardNumber,
+        PostgresDsn,
+        RedisDsn,
+        SecretStr,
     )
     if typ in custom_types:
         if isinstance(obj, str):
@@ -78,6 +103,57 @@ def _dec_hook(typ: type, obj: Any) -> Any:
 
     # If we don't handle it, let msgspec raise an error
     raise NotImplementedError(f"Type {typ} unsupported in dec_hook")
+
+
+def _input_enc_hook(obj: Any) -> Any:
+    """Encoding hook for user-provided values (kwargs) being encoded to JSON.
+
+    Unlike ``_enc_hook`` (used for output serialization), this preserves the
+    real value of ``SecretStr`` instances so programmatically-passed values
+    survive the encode/decode round-trip instead of being masked.
+    """
+    if isinstance(obj, SecretStr):
+        return obj.get_secret_value()
+    return _enc_hook(obj)
+
+
+# JSON Schema equivalents for each custom type
+_SCHEMA_BY_TYPE: dict[type, dict[str, Any]] = {
+    ByteSize: {"type": "integer", "minimum": 0},
+    PastDate: {"type": "string", "format": "date"},
+    FutureDate: {"type": "string", "format": "date"},
+    EmailStr: {"type": "string", "format": "email"},
+    HttpUrl: {"type": "string", "format": "uri"},
+    AnyUrl: {"type": "string", "format": "uri"},
+    IPv4Address: {"type": "string", "format": "ipv4"},
+    IPv6Address: {"type": "string", "format": "ipv6"},
+    IPvAnyAddress: {
+        "anyOf": [
+            {"type": "string", "format": "ipv4"},
+            {"type": "string", "format": "ipv6"},
+        ]
+    },
+    ConStr: {"type": "string"},
+    DirectoryPath: {"type": "string"},
+    FilePath: {"type": "string"},
+    MacAddress: {"type": "string"},
+    PaymentCardNumber: {"type": "string"},
+    PostgresDsn: {"type": "string"},
+    RedisDsn: {"type": "string"},
+    SecretStr: {"type": "string"},
+}
+
+
+def _schema_hook(typ: type) -> dict[str, Any]:
+    """JSON Schema generation hook for custom types.
+
+    Maps msgspec_ext custom types to their JSON Schema equivalents so
+    ``schema()`` works for settings that use them.
+    """
+    try:
+        return _SCHEMA_BY_TYPE[typ]
+    except KeyError:
+        raise TypeError(f"Cannot generate JSON schema for type {typ!r}") from None
 
 
 def _enc_hook(obj: Any) -> Any:
@@ -125,6 +201,101 @@ def _enc_hook(obj: Any) -> Any:
     raise NotImplementedError(
         f"Encoding objects of type {type(obj).__name__} is unsupported"
     )
+
+
+# Shared output encoder. Unlike a plain encoder, this one has an
+# ``enc_hook`` so structs holding custom-typed fields can be encoded.
+# Note: SecretStr values are masked in the output (pydantic-like behavior).
+_output_encoder = msgspec.json.Encoder(enc_hook=_enc_hook)
+
+# Shared input encoder: preserves the real value of custom-type instances
+# (including SecretStr) when re-encoding values for validation round-trips.
+_input_encoder = msgspec.json.Encoder(enc_hook=_input_enc_hook)
+
+
+def _needs_validation(field_type: Any) -> bool:
+    """Check whether a type tree contains validation that msgspec skips.
+
+    Returns True if the annotation contains a custom validating type or
+    a ``msgspec.Meta`` constraint anywhere in the tree (i.e. the value
+    needs to pass through ``dec_hook``/constraint validation).
+    """
+    if isinstance(field_type, type):
+        return field_type in _VALIDATING_TYPES
+    origin = get_origin(field_type)
+    if origin is None:
+        return False
+    if origin is Annotated:
+        args = get_args(field_type)
+        if any(isinstance(arg, msgspec.Meta) for arg in args[1:]):
+            return True
+        return _needs_validation(args[0])
+    if origin is Union or origin is types.UnionType:
+        return any(_needs_validation(arg) for arg in get_args(field_type))
+    # Generic aliases (list[X], dict[K, V], set[X], tuple, ...)
+    return any(_needs_validation(arg) for arg in get_args(field_type))
+
+
+def _decode_collection_default(
+    field_name: str, field_type: Any, default_value: Any
+) -> Any:
+    """Validate a collection default through the standard decode pipeline.
+
+    Defaults for collection fields (``list``/``set``/``frozenset``/``tuple``/
+    ``dict``) whose element types carry validation (custom types or ``Meta``
+    constraints) are round-tripped through ``msgspec.json`` with the same
+    ``dec_hook`` used for env/kwargs values, so every element is validated
+    exactly like a runtime-provided value.
+
+    Returns the original default unchanged when no element validation is
+    needed (avoids needless copies/identity changes for plain collections).
+    """
+    if not _needs_validation(field_type):
+        return default_value
+    try:
+        encoded = _input_encoder.encode(default_value)
+        return msgspec.json.decode(encoded, type=field_type, dec_hook=_dec_hook)
+    except (msgspec.ValidationError, msgspec.EncodeError) as e:
+        raise ValueError(f"Invalid default value for field {field_name!r}: {e}") from e
+
+
+def _make_default_factory(default_value: Any) -> Any:
+    """Build a ``msgspec.field(default_factory=...)`` for a mutable default.
+
+    msgspec rejects non-empty mutable collection defaults as unsafe (they
+    would be shared across instances). Since the value has already been
+    validated by ``_validate_default_value``, each instantiation just needs
+    its own shallow copy — the elements themselves are immutable
+    (``str``/``int`` subclasses or scalars).
+    """
+    if isinstance(default_value, list):
+        return msgspec.field(default_factory=lambda: list(default_value))
+    if isinstance(default_value, set):
+        return msgspec.field(default_factory=lambda: set(default_value))
+    return msgspec.field(default_factory=lambda: dict(default_value))
+
+
+def _check_meta_constraints(field_name: str, field_type: Any, value: Any) -> None:
+    """Enforce ``msgspec.Meta`` constraints on a scalar default value.
+
+    msgspec applies struct defaults directly without decoding them, so
+    constraints like ``PositiveInt`` would otherwise be skipped. This
+    validates the value via a one-shot encode/decode round-trip.
+
+    Args:
+        field_name: Name of the field (used in error messages)
+        field_type: The full field annotation (``Annotated[...]``)
+        value: The scalar default value to check
+
+    Raises:
+        ValueError: If the default violates the Meta constraints
+    """
+    if not any(isinstance(arg, msgspec.Meta) for arg in get_args(field_type)[1:]):
+        return
+    try:
+        msgspec.json.decode(msgspec.json.encode(value), type=field_type)
+    except msgspec.ValidationError as e:
+        raise ValueError(f"Invalid default value for field {field_name!r}: {e}") from e
 
 
 class SettingsConfigDict(msgspec.Struct):
@@ -234,6 +405,16 @@ class BaseSettings:
             # Get default value from class attribute if exists
             if hasattr(cls, field_name):
                 default_value = getattr(cls, field_name)
+                # msgspec applies struct defaults directly (bypassing
+                # dec_hook), so validate/coerce them explicitly here
+                default_value = cls._validate_default_value(
+                    field_name, resolved_type, default_value
+                )
+                # msgspec rejects non-empty mutable collection defaults as
+                # unsafe (shared between instances); wrap them in a
+                # default_factory that copies the already-validated value
+                if isinstance(default_value, (list, set, dict)):
+                    default_value = _make_default_factory(default_value)
                 # Field with default: (name, type, default) - goes to optional
                 optional_fields.append((field_name, resolved_type, default_value))
             else:
@@ -255,6 +436,70 @@ class BaseSettings:
         cls._inject_helper_methods(struct_cls)
 
         return struct_cls
+
+    @classmethod
+    def _validate_default_value(
+        cls, field_name: str, field_type: type, default_value: Any
+    ) -> Any:
+        """Validate and coerce class-level default values.
+
+        msgspec applies struct defaults directly without invoking
+        ``dec_hook``, so an invalid default (e.g.
+        ``email: EmailStr = "not-an-email"``) would otherwise be accepted
+        silently as a plain ``str``. This runs defaults through the custom
+        type's constructor (which validates in ``__new__``), enforces
+        ``Meta`` constraints on scalar defaults, and round-trips collection
+        defaults (``list``/``set``/``tuple``/``dict``) with validating
+        element types through the standard decode pipeline — failing fast at
+        struct creation time.
+
+        Args:
+            field_name: Name of the field (used in error messages)
+            field_type: Resolved field type annotation
+            default_value: The class-level default value
+
+        Returns:
+            The coerced (validated) default value, or the original value if
+            no validation applies
+        """
+        if default_value is None:
+            return default_value
+
+        # Unwrap Annotated[base, ...] and single-non-None unions
+        base = field_type
+        origin = get_origin(field_type)
+        if origin is Annotated:
+            base = get_args(field_type)[0]
+        elif origin is Union or origin is types.UnionType:
+            non_none = [a for a in get_args(field_type) if a is not type(None)]
+            if len(non_none) == 1:
+                base = non_none[0]
+
+        # Custom validating types: run the constructor (validates in __new__)
+        if isinstance(base, type) and base in _VALIDATING_TYPES:
+            if isinstance(default_value, base):
+                # Already a validated instance of the correct type
+                return default_value
+            try:
+                return base(default_value)
+            except (TypeError, ValueError) as e:
+                raise ValueError(
+                    f"Invalid default value for field {field_name!r} "
+                    f"of type {base.__name__}: {e}"
+                ) from e
+
+        # Constrained scalars (e.g. PositiveInt = -10): enforce Meta
+        # constraints via a one-shot encode/decode round-trip
+        if origin is Annotated and isinstance(default_value, (bool, int, float, str)):
+            _check_meta_constraints(field_name, field_type, default_value)
+
+        # Collections (list/set/frozenset/tuple/dict) with validating element
+        # types: round-trip through the same decode pipeline used for
+        # env/kwargs values so every element is validated
+        if isinstance(default_value, (list, set, frozenset, tuple, dict)):
+            return _decode_collection_default(field_name, field_type, default_value)
+
+        return default_value
 
     @classmethod
     def _resolve_field_type(cls, field_type):
@@ -317,13 +562,17 @@ class BaseSettings:
             return {f: getattr(self, f) for f in self.__struct_fields__}
 
         def model_dump_json(self) -> str:
-            """Return settings as a JSON string."""
-            return msgspec.json.encode(self).decode()
+            """Return settings as a JSON string.
+
+            Custom-typed fields are encoded via ``enc_hook``. ``SecretStr``
+            values are masked in the output.
+            """
+            return _output_encoder.encode(self).decode()
 
         @classmethod
         def schema(struct_cls_inner) -> dict[str, Any]:
             """Return JSON schema for the settings."""
-            return msgspec.json.schema(struct_cls_inner)
+            return msgspec.json.schema(struct_cls_inner, schema_hook=_schema_hook)
 
         # Attach methods to Struct class
         struct_cls.model_dump = model_dump
@@ -367,7 +616,9 @@ class BaseSettings:
             # Get or create cached encoder/decoder pair atomically
             encoder_decoder = cls._encoder_cache.get(struct_cls)
             if encoder_decoder is None:
-                encoder = msgspec.json.Encoder()
+                # enc_hook lets users pass already-validated instances
+                # (e.g. AppSettings(email=EmailStr("a@b.com"))) as kwargs
+                encoder = msgspec.json.Encoder(enc_hook=_input_enc_hook)
                 decoder = msgspec.json.Decoder(type=struct_cls, dec_hook=_dec_hook)
                 encoder_decoder = (encoder, decoder)
                 cls._encoder_cache[struct_cls] = encoder_decoder

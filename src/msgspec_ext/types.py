@@ -672,6 +672,16 @@ class _ConStr(str):
     """Constrained string with validation.
 
     String with optional min_length, max_length, and pattern constraints.
+
+    Note:
+        As a field annotation, a bare ``ConStr`` applies no constraints (it is
+        equivalent to ``str``). For declarative constraints on fields, use
+        msgspec's native syntax instead::
+
+            name: Annotated[str, msgspec.Meta(min_length=3, pattern=r"^[a-z]+$")]
+
+        The constructor form ``ConStr(value, min_length=..., max_length=...,
+        pattern=...)`` is intended for manual (imperative) validation.
     """
 
     __slots__ = ("_max_length", "_min_length", "_pattern")

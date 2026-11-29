@@ -20,6 +20,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   latest available twine (6.2.0) rejects, so `uv build` + `twine check`
   was failing on every current PR (the unpinned build resolves hatchling
   1.33.0). Relax the pin once twine supports metadata 2.5.
+- **Default values are now validated** - msgspec applies struct defaults
+  directly (bypassing `dec_hook`), so invalid defaults like
+  `email: EmailStr = "not-an-email"` or `port: PositiveInt = -10` were
+  silently accepted. Defaults for custom types and `Meta`-constrained
+  scalars are now validated/coerced at settings-class creation time.
+- **Collection defaults are validated element-by-element** - defaults for
+  `list`/`set`/`tuple`/`dict` fields with validating element types (e.g.
+  `list[EmailStr]`, `dict[str, PositiveInt]`, including `Meta` constraints
+  on the collection itself) are round-tripped through the same decode
+  pipeline used for env/kwargs values.
+- **Mutable defaults now work (and are isolated per instance)** - msgspec
+  rejects non-empty mutable collection defaults as unsafe (shared between
+  instances). Validated mutable defaults are now converted to
+  `msgspec.field(default_factory=...)`, so `tags: list[str] = ["x"]` works
+  and mutations on one instance no longer leak to others.
+- **`model_dump_json()` no longer fails for custom-typed fields** - the
+  output encoder now uses `enc_hook`, so fields holding real `EmailStr`,
+  `HttpUrl`, `ByteSize`, etc. values can be serialized. `SecretStr` values
+  are masked in the output.
+- **kwargs with already-validated instances no longer fail** - the internal
+  encoder now uses an input `enc_hook`, so `AppSettings(email=EmailStr(...))`
+  round-trips correctly. `SecretStr` instances keep their real value on
+  input (masking only applies to output serialization).
+- **`ConStr` works as a field annotation** - a bare `ConStr` field no longer
+  raises `NotImplementedError` in `dec_hook` (it behaves as an unconstrained
+  `str`). For declarative constraints, use
+  `Annotated[str, msgspec.Meta(min_length=..., pattern=...)]`.
+- **`schema()` works with custom types** - a `schema_hook` is now provided,
+  mapping custom types to JSON Schema (`EmailStr` → `format: email`,
+  `HttpUrl` → `format: uri`, `ByteSize` → `integer, minimum: 0`, etc.).
+- Added regression tests covering all the above (37 new tests, 267 total)
 
 ## [0.5.1] - 2026-03-22
 
