@@ -134,7 +134,7 @@ gh pr create \
 GitHub Actions will automatically:
 - ✅ **Run ruff format check**
 - ✅ **Run ruff lint**
-- ✅ **Run tests** on Python 3.10, 3.11, 3.12, 3.13
+- ✅ **Run tests** on Python 3.11, 3.12, 3.13
 - ✅ **Build package**
 
 Fix any failures:
@@ -207,7 +207,7 @@ We use an automated release script that creates a release PR with full security 
    - Verify files changed (only `version.py` and `CHANGELOG.md`)
    - Wait for CI checks to pass:
      - Ruff lint & format
-     - Tests (Python 3.10, 3.11, 3.12, 3.13)
+     - Tests (Python 3.11, 3.12, 3.13)
      - Build distribution
      - **Security validation** (server-side file check)
 
@@ -396,7 +396,7 @@ If CI fails:
 2. **Reproduce locally**
    ```bash
    # Use same Python version as CI
-   uv python install 3.10
+   uv python install 3.11
    uv run pytest -v
    ```
 
@@ -448,7 +448,7 @@ Main branch is protected with **maximum security**:
 - ✅ **Enforce for admins** - Even repository owners must use PRs
 - ✅ **Require status checks to pass** - All CI must be green
   - CI / Ruff Lint & Format
-  - CI / Test Python 3.10, 3.11, 3.12, 3.13
+  - CI / Test Python 3.11, 3.12, 3.13
   - CI / Build distribution
   - Validate Release / Validate Only Release Files Changed
 - ✅ **Require branches up-to-date** - Must rebase on latest main
@@ -537,7 +537,7 @@ uv run ruff check --fix
 
 The project uses GitHub Actions for CI/CD:
 
-- **CI** (`ci.yml`) - Lint, format, test on Python 3.10-3.13
+- **CI** (`ci.yml`) - Lint, format, test on Python 3.11-3.13
 - **Validate Release** (`validate-release.yml`) - Security validation for releases
 - **Publish** (`publish.yml`) - Publishes to PyPI after validation
 - **Merge Bot** (`merge-bot.yml`) - Command-based PR merging with `/merge` and `/update`

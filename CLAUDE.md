@@ -138,7 +138,7 @@ fields = required_fields + optional_fields  # Correct order
 ## Linting & Code Style
 
 **Ruff configuration** (`pyproject.toml`):
-- Target: Python 3.10+
+- Target: Python 3.11+
 - Line length: 88
 - Strict linting for `src/`
 - Relaxed rules for `tests/` and `examples/`

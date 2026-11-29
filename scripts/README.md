@@ -223,7 +223,7 @@ The script applies these **best practices** from major OSS projects (PyTorch, Te
 - **Require checks to pass** - All tests must pass before merge
 - **Required checks** (using correct workflow names):
   - `CI / Ruff Lint & Format` - Code linting and formatting
-  - `CI / Test Python 3.10` - Test suite on Python 3.10
+  - `CI / Test Python 3.11` - Test suite on Python 3.11
   - `CI / Test Python 3.11` - Test suite on Python 3.11
   - `CI / Test Python 3.12` - Test suite on Python 3.12
   - `CI / Test Python 3.13` - Test suite on Python 3.13
