@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs 3.11/3.12/3.13, and the `typing-extensions` and `exceptiongroup`
   backport dependencies have been dropped from the lock file.
 
+### Fixed
+- **Build distribution CI job** - pin `hatchling>=1.27,<1.30` in
+  `[build-system]`: hatchling 1.30+ emits core metadata 2.5, which the
+  latest available twine (6.2.0) rejects, so `uv build` + `twine check`
+  was failing on every current PR (the unpinned build resolves hatchling
+  1.33.0). Relax the pin once twine supports metadata 2.5.
+
 ## [0.5.1] - 2026-03-22
 
 ### Added

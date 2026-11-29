@@ -1,5 +1,8 @@
 [build-system]
-requires = ["hatchling"]
+# Pin rationale: hatchling >= 1.30 emits core metadata 2.5, which the latest
+# available twine (6.2.0) rejects, breaking the `twine check` CI job.
+# Relax this pin once a twine release supports metadata 2.5.
+requires = ["hatchling>=1.27,<1.30"]
 build-backend = "hatchling.build"
 
 [project]
