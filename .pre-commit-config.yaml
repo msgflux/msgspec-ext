@@ -7,12 +7,12 @@ repos:
       - id: gitleaks
 
   - repo: https://github.com/astral-sh/uv-pre-commit    
-    rev: 0.13.9 # uv version.
+    rev: 0.13.15 # uv version.
     hooks:
       - id: uv-lock
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.6
+    rev: v0.17.7
     hooks:
       - id: ruff
         args: [--fix]
