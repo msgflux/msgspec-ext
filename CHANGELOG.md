@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Optional native JSON guard for GIL-enabled CPython 3.11–3.14 on Linux x86-64.
+
 ## [0.6.0] - 2026-11-29
 
 ### Changed

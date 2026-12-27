@@ -44,6 +44,31 @@ Using uv (recommended):
 uv add msgspec-ext
 ```
 
+## Optional JSON guard
+
+Linux x86-64 wheels for GIL-enabled CPython 3.11 through 3.14 include a C
+predicate for callers that can reuse plain JSON trees. Other installations
+keep the universal wheel. Always provide a fallback.
+
+```python
+try:
+    from msgspec_ext.json_guard import eligible
+except ImportError:
+    eligible = None
+
+payload = {"messages": ["hello", None, 1.5]}
+can_reuse = eligible is not None and eligible(payload, 512, 262144)
+```
+
+This example reserves non-ASCII string values of 512 through 262144 Python
+characters for a separate processing step. Pass 1 and 0 to disable that
+exclusion. Keys must be exact strings. Values must be exact dictionaries,
+lists, strings, integers, finite floats, booleans or None. The predicate
+does not call conversion hooks or copy the tree. It declines cycles,
+more than 64 nested containers and walks over 65536 values including
+repeated references. False means the caller should use its normal path.
+True does not guarantee encodability, for example with lone surrogates.
+
 ## Quick Start
 
 ### With BaseSettings (Environment Variables)
