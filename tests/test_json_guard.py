@@ -318,3 +318,72 @@ def test_indexed_maps_argument_checks():
         guard.validate_indexed_maps([], 2**100, 1, bool)
     with pytest.raises(TypeError):
         guard.validate_indexed_maps([], 1, 1, None)
+
+
+def test_capture_indexed_order_size_and_unicode():
+    import sys
+
+    records = [{"id": "ação"}, {"id": "雪😀"}]
+    data = [msgspec.msgpack.encode([1, {"x": 1}]), '{"x":"á"}']
+    rows = list(reversed(list(enumerate(data))))
+    cost = sum(
+        sys.getsizeof(x) + sys.getsizeof(r["id"]) + 96
+        for x, r in zip(data, records, strict=True)
+    )
+    calls = []
+
+    def check(i, payload):
+        calls.append((i, payload))
+        return True
+
+    def capture(budget):
+        return guard.capture_indexed_maps(rows, records, 1, check, "id", budget, 96)
+
+    assert capture(cost + 1) == (
+        None,
+        1,
+        [(data[0], "ação", True), (data[1], "雪😀", True)],
+    )
+    assert calls == [(1, data[1])]
+    for budget in (0, 1, cost):
+        assert capture(budget) == (None, 0, None)
+    assert len(calls) == 4
+
+
+def test_capture_gap_duplicates_and_errors():
+    def capture(rows, records=({"id": "a"}, {"id": "b"}), budget=4096):
+        def validate(_i, payload):
+            if payload == "bad":
+                raise RuntimeError("corrupt")
+            return True
+
+        return guard.capture_indexed_maps(rows, records, 1, validate, "id", budget, 8)
+
+    assert capture([(1, "x")]) == (0, 0, None)
+    assert capture([(0, "x"), (0, "x"), (1, "y")]) == (None, 0, None)
+    for record in ({}, {"id": ""}, {"id": None}, 1):
+        assert capture([(0, "x")], [record]) == (None, 0, None)
+    for rows in ([(1, "bad")], [(0, "x"), (1, "bad")], [(0, "x"), (0, "bad")]):
+        with pytest.raises(RuntimeError, match="corrupt"):
+            capture(rows, budget=1)
+    with pytest.raises(IndexError):
+        capture([(2, "x")])
+    with pytest.raises(ValueError):
+        capture([], budget=-1)
+    with pytest.raises(OverflowError):
+        capture([], budget=2**100)
+
+
+def test_capture_records_snapshot_and_size_error():
+    records = [{"id": "a"}]
+
+    def mutate(*_args):
+        records.clear()
+        return True
+
+    class Invalid:
+        def __sizeof__(self):
+            raise RuntimeError("size")
+
+    with pytest.raises(RuntimeError, match="size"):
+        guard.capture_indexed_maps([(0, Invalid())], records, 1, mutate, "id", 1024, 0)
