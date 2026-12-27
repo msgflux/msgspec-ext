@@ -205,3 +205,33 @@ def test_invalid_utf8_in_keys_and_values(raw):
     prefix = b"\x92\x01\x81"
     assert not guard.msgpack_map(prefix + field + b"\xc0", 1)
     assert not guard.msgpack_map(prefix + b"\xa0" + field, 1)
+
+
+def test_unique_strings():
+    rows = [{"x": 1, "id": "ação"}, {"id": "世界"}, {"id": "a\0b"}]
+    assert guard.unique_strings([], "id")
+    assert guard.unique_strings(rows, "id")
+    assert guard.unique_strings([{"名": "a"}, {"名": "b"}], "名")
+    assert not guard.unique_strings([*rows, {"id": "ação".encode().decode()}], "id")
+    for row in [{}, None, {"id": None}, {"id": ""}, {"id": 1}, {"id": []}]:
+        assert not guard.unique_strings([*rows, row], "id")
+    assert not guard.unique_strings(tuple(rows), "id")
+    assert not guard.unique_strings(rows, b"id")
+    with pytest.raises(TypeError):
+        guard.unique_strings(rows)
+
+
+def test_unique_strings_does_not_call_custom_methods():
+    class Key(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            raise AssertionError
+
+    class Row(dict):
+        def get(self, *_args):
+            raise AssertionError
+
+    assert not guard.unique_strings([{Key("id"): "a"}], "id")
+    assert not guard.unique_strings([{"id": Key("a")}], "id")
+    assert not guard.unique_strings([Row(id="a")], "id")
