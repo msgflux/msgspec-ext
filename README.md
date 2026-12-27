@@ -114,13 +114,13 @@ verified = msgpack_map is not None and msgpack_map(data, 1)
 
 Here the second argument is the expected version tag. A true result proves
 the complete bytes object is a compact two-element array with that positive
-fixint tag (0 through 127) and a map. Nested values may contain ASCII text,
-integers, finite floats, booleans, nulls, arrays and maps with ASCII string
+fixint tag (0 through 127) and a map. Nested values may contain valid UTF-8 text,
+integers, finite floats, booleans, nulls, arrays and maps with UTF-8 string
 keys. The guard checks representation only. It does not check application
 fields or key uniqueness.
 
 Use the normal decoder whenever the result is false. Valid records may
-fall back, including non-ASCII strings, other encodings of the envelope,
+fall back, including other encodings of the envelope
 and values deeper than 32 levels below the top-level map.
 
 ### Copying flat Python containers
