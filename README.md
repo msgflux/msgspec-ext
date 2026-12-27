@@ -149,6 +149,28 @@ This is a Python copy operation. It preserves non-finite floats and bytes
 and makes no guarantee about JSON encodability. Nested containers and
 subclasses return None without invoking custom copy hooks.
 
+### Checking a unique string field
+
+Use the optional guard to recognize records with distinct nonempty string
+identifiers before taking a fast path.
+
+```python
+try:
+    from msgspec_ext.json_guard import unique_strings
+except ImportError:
+    unique_strings = None
+
+rows = [{"id": "abc"}, {"id": "ação"}]
+verified = unique_strings is not None and unique_strings(rows, "id")
+```
+
+Here both IDs qualify. The check uses a temporary set and accepts an empty
+list. It requires an exact list of exact dictionaries and an exact string
+field name. It declines non-string or subclass keys encountered before the
+field, missing fields, empty strings, string subclasses and duplicates.
+Use the application's normal validation when the guard is absent or returns
+false. Other values in the records are outside the scope of this check.
+
 ## Quick Start
 
 ### With BaseSettings (Environment Variables)

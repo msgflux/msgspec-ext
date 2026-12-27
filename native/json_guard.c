@@ -148,7 +148,53 @@ static PyObject *copy_flat(PyObject *self, PyObject *v) {
   Py_RETURN_NONE;
 }
 
+/* Walk exact keys instead of looking up a field through a potentially
+   user-defined key's equality method. Only exact strings enter the set. */
+static PyObject *unique_strings(PyObject *self, PyObject *const *args,
+                                Py_ssize_t argc) {
+  if (argc != 2)
+    return PyErr_Format(PyExc_TypeError, "expected records and field");
+  if (!PyList_CheckExact(args[0]) || !PyUnicode_CheckExact(args[1]))
+    Py_RETURN_FALSE;
+  PyObject *seen = PySet_New(NULL);
+  if (seen == NULL)
+    return NULL;
+  Py_ssize_t count = PyList_GET_SIZE(args[0]);
+  for (Py_ssize_t i = 0; i < count; i++) {
+    PyObject *row = PyList_GET_ITEM(args[0], i);
+    if (!PyDict_CheckExact(row))
+      goto decline;
+    Py_ssize_t pos = 0;
+    PyObject *key, *value, *field = NULL;
+    while (PyDict_Next(row, &pos, &key, &value)) {
+      if (!PyUnicode_CheckExact(key))
+        goto decline;
+      if (key == args[1] || PyUnicode_Compare(key, args[1]) == 0) {
+        field = value;
+        break;
+      }
+    }
+    if (field == NULL || !PyUnicode_CheckExact(field) ||
+        PyUnicode_GET_LENGTH(field) == 0)
+      goto decline;
+    if (PySet_Add(seen, field) < 0) {
+      Py_DECREF(seen);
+      return NULL;
+    }
+    if (PySet_GET_SIZE(seen) != i + 1)
+      goto decline;
+  }
+  Py_DECREF(seen);
+  Py_RETURN_TRUE;
+decline:
+  Py_DECREF(seen);
+  Py_RETURN_FALSE;
+}
+
 static PyMethodDef methods[] = {
+    {"unique_strings", (PyCFunction)unique_strings, METH_FASTCALL,
+     "unique_strings(records, field, /)\n--\n\nCheck for distinct nonempty "
+     "strings in one field of a list of dictionaries."},
     {"msgpack_map", (PyCFunction)msgpack_map, METH_FASTCALL,
      "msgpack_map(data, tag, /)\n--\n\nCheck a compact tagged MessagePack map "
      "of JSON values."},
