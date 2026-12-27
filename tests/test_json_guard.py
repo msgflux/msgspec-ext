@@ -100,7 +100,6 @@ def test_tagged_map(tag):
     [
         {"x": b"binary"},
         {1: "non-string key"},
-        {"text": "olá"},
         {"x": float("nan")},
         {"x": float("-inf")},
         {"x": msgspec.msgpack.Ext(1, b"abc")},
@@ -171,3 +170,38 @@ def test_flat_copy_declines_mutable_and_custom_values_without_hooks():
         object(),
     ):
         assert guard.copy_flat(obj) is None
+
+
+def test_utf8_map_keys_and_values():
+    text = "\0\x7f\x80\u07ff\u0800\ud7ff\ue000\uffff\U00010000\U0010ffff"
+    data = msgspec.msgpack.encode([1, {"ação": [{"世界": text}, "🙂" * 17000]}])
+    assert guard.msgpack_map(data, 1)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "80",
+        "c080",
+        "c1bf",
+        "c2",
+        "c27f",
+        "e09fbf",
+        "eda080",
+        "edbfbf",
+        "e180",
+        "e18041",
+        "f08fbfbf",
+        "f4908080",
+        "f5808080",
+        "f09080",
+        "f09080ff",
+        "ff",
+    ],
+)
+def test_invalid_utf8_in_keys_and_values(raw):
+    data = bytes.fromhex(raw)
+    field = bytes([0xA0 + len(data)]) + data
+    prefix = b"\x92\x01\x81"
+    assert not guard.msgpack_map(prefix + field + b"\xc0", 1)
+    assert not guard.msgpack_map(prefix + b"\xa0" + field, 1)

@@ -29,6 +29,30 @@ static int frame_ascii(const unsigned char *s, size_t n) {
     mask |= s[i];
   return mask < 128;
 }
+// RFC 3629. Restrict the second byte to exclude overlong encodings,
+// UTF-16 surrogates and code points beyond U+10FFFF.
+static int frame_utf8(const unsigned char *s, size_t n) {
+  if (frame_ascii(s, n))
+    return 1;
+  for (size_t i = 0; i < n;) {
+    unsigned lead = s[i++];
+    if (lead < 0x80)
+      continue;
+    if (lead < 0xc2 || lead > 0xf4)
+      return 0;
+    unsigned extra = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+    if (n - i < extra)
+      return 0;
+    unsigned next = s[i];
+    if ((lead == 0xe0 && next < 0xa0) || (lead == 0xed && next >= 0xa0) ||
+        (lead == 0xf0 && next < 0x90) || (lead == 0xf4 && next >= 0x90))
+      return 0;
+    for (unsigned j = 0; j < extra; j++)
+      if ((s[i++] & 0xc0) != 0x80)
+        return 0;
+  }
+  return 1;
+}
 // No extensions or binary strings. Map keys must always be strings.
 static int frame_value(FrameReader *r, unsigned depth, int key) {
   if (!r->left || depth > 32)
@@ -42,7 +66,7 @@ static int frame_value(FrameReader *r, unsigned depth, int key) {
     else if (!frame_length(r, 1u << (t - 0xd9), &n))
       return 0;
     const unsigned char *s = r->p;
-    return frame_take(r, n) && frame_ascii(s, n);
+    return frame_take(r, n) && frame_utf8(s, n);
   }
   if (key)
     return 0;
