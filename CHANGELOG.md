@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Optional native `json_guard.msgpack_map` for checking tagged JSON-compatible MessagePack maps without decoding a tree.
+- Optional `json_guard.copy_flat` for shallow Python records containing only immutable builtins.
 
 ## [0.8.0] - 2026-12-26
 

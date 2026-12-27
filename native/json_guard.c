@@ -122,10 +122,39 @@ static PyObject *omit_string(PyObject *self, PyObject *const *args,
 
 #include "msgpack_guard.h"
 
+/* For Python snapshots, bytes and non-finite floats can be shared as-is.
+   Exact builtins only. Never dispatch to a user iterator or conversion hook. */
+static inline int immutable_leaf(PyObject *x) {
+  return PyUnicode_CheckExact(x) || x == Py_None || PyBool_Check(x) ||
+         PyLong_CheckExact(x) || PyFloat_CheckExact(x) || PyBytes_CheckExact(x);
+}
+static PyObject *copy_flat(PyObject *self, PyObject *v) {
+  if (PyDict_CheckExact(v)) {
+    PyObject *key, *value;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(v, &pos, &key, &value)) {
+      if (!PyUnicode_CheckExact(key) || !immutable_leaf(value))
+        Py_RETURN_NONE;
+    }
+    return PyDict_Copy(v);
+  }
+  if (PyList_CheckExact(v)) {
+    Py_ssize_t n = PyList_GET_SIZE(v);
+    for (Py_ssize_t i = 0; i < n; i++)
+      if (!immutable_leaf(PyList_GET_ITEM(v, i)))
+        Py_RETURN_NONE;
+    return PyList_GetSlice(v, 0, n);
+  }
+  Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
     {"msgpack_map", (PyCFunction)msgpack_map, METH_FASTCALL,
      "msgpack_map(data, tag, /)\n--\n\nCheck a compact tagged MessagePack map "
      "of JSON values."},
+    {"copy_flat", copy_flat, METH_O,
+     "copy_flat(value, /)\n--\n\nCopy a flat native dict or list of immutable "
+     "leaves, or return None."},
     {"omit_string", (PyCFunction)omit_string, METH_FASTCALL,
      "omit_string(buffer, encoded_key, /)\n--\n\nRemove a top-level string "
      "field from trusted compact JSON in place."},

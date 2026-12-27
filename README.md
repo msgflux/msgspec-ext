@@ -123,6 +123,32 @@ Use the normal decoder whenever the result is false. Valid records may
 fall back, including non-ASCII strings, other encodings of the envelope,
 and values deeper than 32 levels below the top-level map.
 
+### Copying flat Python containers
+
+Use the optional native helper to detach a shallow record without traversing
+it in Python. Provide a fallback for nested or custom types.
+
+```python
+from copy import deepcopy
+
+try:
+    from msgspec_ext.json_guard import copy_flat
+except ImportError:
+    copy_flat = None
+
+record = {"role": "user", "content": "hello"}
+snapshot = copy_flat(record) if copy_flat is not None else None
+if snapshot is None:
+    snapshot = deepcopy(record)
+```
+
+The result is a separate list or dictionary with the same immutable values.
+Only exact lists and dictionaries with exact string keys qualify. Supported
+leaves are exact strings, bytes, integers, floats, booleans and None.
+This is a Python copy operation. It preserves non-finite floats and bytes
+and makes no guarantee about JSON encodability. Nested containers and
+subclasses return None without invoking custom copy hooks.
+
 ## Quick Start
 
 ### With BaseSettings (Environment Variables)
