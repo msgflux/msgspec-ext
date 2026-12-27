@@ -149,7 +149,23 @@ static PyObject *copy_flat(PyObject *self, PyObject *v) {
 }
 
 /* Walk exact keys instead of looking up a field through a potentially
-   user-defined key's equality method. Only exact strings enter the set. */
+   user-defined key's equality method. Return a borrowed nonempty string or NULL to decline. */
+static inline PyObject *string_field(PyObject *row, PyObject *name) {
+  if (!PyDict_CheckExact(row))
+    return NULL;
+  Py_ssize_t pos = 0;
+  PyObject *key, *value;
+  while (PyDict_Next(row, &pos, &key, &value)) {
+    if (!PyUnicode_CheckExact(key))
+      return NULL;
+    if (key == name || PyUnicode_Compare(key, name) == 0)
+      return PyUnicode_CheckExact(value) && PyUnicode_GET_LENGTH(value)
+                 ? value
+                 : NULL;
+  }
+  return NULL;
+}
+
 static PyObject *unique_strings(PyObject *self, PyObject *const *args,
                                 Py_ssize_t argc) {
   if (argc != 2)
@@ -161,21 +177,8 @@ static PyObject *unique_strings(PyObject *self, PyObject *const *args,
     return NULL;
   Py_ssize_t count = PyList_GET_SIZE(args[0]);
   for (Py_ssize_t i = 0; i < count; i++) {
-    PyObject *row = PyList_GET_ITEM(args[0], i);
-    if (!PyDict_CheckExact(row))
-      goto decline;
-    Py_ssize_t pos = 0;
-    PyObject *key, *value, *field = NULL;
-    while (PyDict_Next(row, &pos, &key, &value)) {
-      if (!PyUnicode_CheckExact(key))
-        goto decline;
-      if (key == args[1] || PyUnicode_Compare(key, args[1]) == 0) {
-        field = value;
-        break;
-      }
-    }
-    if (field == NULL || !PyUnicode_CheckExact(field) ||
-        PyUnicode_GET_LENGTH(field) == 0)
+    PyObject *field = string_field(PyList_GET_ITEM(args[0], i), args[1]);
+    if (field == NULL)
       goto decline;
     if (PySet_Add(seen, field) < 0) {
       Py_DECREF(seen);
@@ -191,7 +194,37 @@ decline:
   Py_RETURN_FALSE;
 }
 
+/* Dictionary insertion preserves the first key object and encounter order. */
+static PyObject *distinct_strings(PyObject *self, PyObject *const *args,
+                                  Py_ssize_t argc) {
+  if (argc != 2)
+    return PyErr_Format(PyExc_TypeError, "expected records and field");
+  if (!PyList_CheckExact(args[0]) || !PyUnicode_CheckExact(args[1]))
+    Py_RETURN_NONE;
+  PyObject *seen = PyDict_New();
+  if (seen == NULL)
+    return NULL;
+  Py_ssize_t count = PyList_GET_SIZE(args[0]);
+  for (Py_ssize_t i = 0; i < count; i++) {
+    PyObject *field = string_field(PyList_GET_ITEM(args[0], i), args[1]);
+    if (field == NULL) {
+      Py_DECREF(seen);
+      Py_RETURN_NONE;
+    }
+    if (PyDict_SetItem(seen, field, Py_None) < 0) {
+      Py_DECREF(seen);
+      return NULL;
+    }
+  }
+  PyObject *result = PyDict_Keys(seen);
+  Py_DECREF(seen);
+  return result;
+}
+
 static PyMethodDef methods[] = {
+    {"distinct_strings", (PyCFunction)distinct_strings, METH_FASTCALL,
+     "distinct_strings(records, field, /)\n--\n\nCollect distinct nonempty "
+     "strings in first occurrence order, or return None."},
     {"unique_strings", (PyCFunction)unique_strings, METH_FASTCALL,
      "unique_strings(records, field, /)\n--\n\nCheck for distinct nonempty "
      "strings in one field of a list of dictionaries."},
