@@ -129,3 +129,45 @@ def test_long_strings_and_containers():
     value = {str(i): list(range(256)) for i in range(17)}
     value["text"] = "a" * 65536
     assert guard.msgpack_map(msgspec.msgpack.encode([1, value]), 1)
+
+
+def test_flat_copy_retains_only_immutable_leaves():
+    values = [None, True, -0.0, float("nan"), 1 << 200, b"bytes", "🦉"]
+    for source in (
+        values,
+        dict(zip(map(str, range(len(values))), values, strict=True)),
+        {},
+        [],
+    ):
+        copied = guard.copy_flat(source)
+        assert type(copied) is type(source) and copied is not source
+        assert list(copied) == list(source)
+        assert all(
+            copied[k] is source[k]
+            for k in (source if isinstance(source, dict) else range(len(source)))
+        )
+
+
+def test_flat_copy_declines_mutable_and_custom_values_without_hooks():
+    class Custom(dict):
+        def items(self):
+            raise AssertionError
+
+    class Name(str):
+        pass
+
+    cycle = []
+    cycle.append(cycle)
+    for obj in (
+        cycle,
+        {1: "x"},
+        (1,),
+        Custom(),
+        {Name("x"): 1},
+        [Name("x")],
+        {"x": []},
+        [bytearray()],
+        {"metadata": {}},
+        object(),
+    ):
+        assert guard.copy_flat(obj) is None
