@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.11.0] - 2026-12-27
 
 ### Added
+- Optional native `json_guard.validate_indexed_maps` for streamed MessagePack validation and missing position detection.
+
+### Added
 - Optional native `json_guard.distinct_strings` for ordered string field collection.
 
 ## [0.10.0] - 2026-12-27

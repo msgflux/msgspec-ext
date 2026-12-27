@@ -1,5 +1,6 @@
 #include <Python.h>
 #include <stdint.h>
+#include <string.h>
 typedef struct {
   const unsigned char *p;
   size_t left;
@@ -102,27 +103,100 @@ static int frame_value(FrameReader *r, unsigned depth, int key) {
   return 1;
 }
 // Accept only the compact [positive-fixint tag, map] envelope.
+static int frame_tag(PyObject *value) {
+  if (!PyLong_CheckExact(value))
+    return -1;
+  int overflow = 0;
+  long tag = PyLong_AsLongAndOverflow(value, &overflow);
+  return overflow || tag < 0 || tag > 127 ? -1 : (int)tag;
+}
+
+static int frame_map(PyObject *b, int tag) {
+  if (!PyBytes_CheckExact(b))
+    return 0;
+  FrameReader r = {(const unsigned char *)PyBytes_AS_STRING(b),
+                   (size_t)PyBytes_GET_SIZE(b)};
+  if (r.left < 3 || r.p[0] != 0x92 || r.p[1] != tag)
+    return 0;
+  unsigned m = r.p[2];
+  if ((m & 0xf0) != 0x80 && m != 0xde && m != 0xdf)
+    return 0;
+  frame_take(&r, 2);
+  return frame_value(&r, 0, 0) && r.left == 0;
+}
+
 // False always delegates to the application's normal decoder.
 static PyObject *msgpack_map(PyObject *self, PyObject *const *args,
                              Py_ssize_t argc) {
   if (argc != 2)
     return PyErr_Format(PyExc_TypeError, "expected data and tag");
-  PyObject *b = args[0];
-  if (!PyLong_CheckExact(args[1]))
-    Py_RETURN_FALSE;
-  int overflow = 0;
-  long tag = PyLong_AsLongAndOverflow(args[1], &overflow);
-  if (overflow || tag < 0 || tag > 127)
-    Py_RETURN_FALSE;
-  if (!PyBytes_CheckExact(b))
-    Py_RETURN_FALSE;
-  FrameReader r = {(const unsigned char *)PyBytes_AS_STRING(b),
-                   (size_t)PyBytes_GET_SIZE(b)};
-  if (r.left < 3 || r.p[0] != 0x92 || r.p[1] != tag)
-    Py_RETURN_FALSE;
-  unsigned m = r.p[2];
-  if ((m & 0xf0) != 0x80 && m != 0xde && m != 0xdf)
-    Py_RETURN_FALSE;
-  frame_take(&r, 2);
-  return PyBool_FromLong(frame_value(&r, 0, 0) && r.left == 0);
+  int tag = frame_tag(args[1]);
+  return PyBool_FromLong(tag >= 0 && frame_map(args[0], tag));
+}
+
+// Consume a bounded batch without building a list of payloads. Fetch the
+// next row before releasing the previous one, as in a Python unpacking loop.
+static PyObject *validate_indexed_maps(PyObject *self, PyObject *const *args,
+                                        Py_ssize_t argc) {
+  if (argc != 4 || !PyLong_CheckExact(args[1]) || !PyCallable_Check(args[3]))
+    return PyErr_Format(PyExc_TypeError, "expected rows, count, tag and validator");
+  Py_ssize_t count = PyLong_AsSsize_t(args[1]);
+  if (count < 0) {
+    if (PyErr_Occurred())
+      return NULL;
+    return PyErr_Format(PyExc_ValueError, "negative row count");
+  }
+  int tag = frame_tag(args[2]);
+  if (tag < 0)
+    return PyErr_Format(PyExc_ValueError, "expected a tag from 0 to 127");
+  PyObject *it = PyObject_GetIter(args[0]);
+  if (it == NULL)
+    return NULL;
+  unsigned char *seen = PyMem_Calloc((size_t)count, 1);
+  PyObject *row = NULL, *result = NULL;
+  if (seen == NULL) {
+    Py_DECREF(it);
+    return PyErr_NoMemory();
+  }
+  while (1) {
+    PyObject *next = PyIter_Next(it);
+    if (next == NULL) {
+      if (PyErr_Occurred())
+        goto done;
+      break;
+    }
+    Py_XSETREF(row, next);
+    if (!PyTuple_CheckExact(row) || PyTuple_GET_SIZE(row) != 2 ||
+        !PyLong_CheckExact(PyTuple_GET_ITEM(row, 0))) {
+      PyErr_SetString(PyExc_TypeError, "expected an (index, payload) tuple");
+      goto done;
+    }
+    PyObject *key = PyTuple_GET_ITEM(row, 0);
+    Py_ssize_t index = PyLong_AsSsize_t(key);
+    if (index < 0 || index >= count) {
+      if (!PyErr_Occurred())
+        PyErr_SetString(PyExc_IndexError, "row index outside batch");
+      goto done;
+    }
+    PyObject *data = PyTuple_GET_ITEM(row, 1);
+    if (!frame_map(data, tag)) {
+      PyObject *valid = PyObject_CallFunctionObjArgs(args[3], key, data, NULL);
+      if (valid == NULL)
+        goto done;
+      int accepted = valid == Py_True;
+      Py_DECREF(valid);
+      if (!accepted) {
+        PyErr_SetString(PyExc_ValueError, "validator must return True");
+        goto done;
+      }
+    }
+    seen[index] = 1;
+  }
+  unsigned char *gap = memchr(seen, 0, (size_t)count);
+  result = gap ? PyLong_FromSsize_t(gap - seen) : Py_NewRef(Py_None);
+done:
+  PyMem_Free(seen);
+  Py_XDECREF(row);
+  Py_DECREF(it);
+  return result;
 }
