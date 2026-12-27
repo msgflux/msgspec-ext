@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-27
+
 ### Added
 - Optional native `json_guard.unique_strings` for checking a field of a list of dictionaries.
 
