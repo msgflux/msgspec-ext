@@ -235,3 +235,25 @@ def test_unique_strings_does_not_call_custom_methods():
     assert not guard.unique_strings([{Key("id"): "a"}], "id")
     assert not guard.unique_strings([{"id": Key("a")}], "id")
     assert not guard.unique_strings([Row(id="a")], "id")
+    assert guard.distinct_strings([{Key("id"): "a"}], "id") is None
+    assert guard.distinct_strings([{"id": Key("a")}], "id") is None
+    assert guard.distinct_strings([Row(id="a")], "id") is None
+
+
+def test_distinct_strings_keeps_first_key_and_order():
+    first = "olá\0世界"
+    second = first.encode().decode()
+    assert first is not second
+    rows = [{"x": 1, "名": first}, {"名": "abc"}, {"名": second}]
+    values = guard.distinct_strings(rows, "名")
+    assert values == [first, "abc"]
+    assert values[0] is first
+    values.clear()
+    assert rows[0]["名"] is first
+    assert guard.distinct_strings([], "id") == []
+    for row in [None, {}, {"名": None}, {"名": ""}, {"名": 1}, {"名": []}]:
+        assert guard.distinct_strings([*rows, row], "名") is None
+    assert guard.distinct_strings(tuple(rows), "名") is None
+    assert guard.distinct_strings(rows, b"id") is None
+    with pytest.raises(TypeError):
+        guard.distinct_strings(rows)

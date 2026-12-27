@@ -171,6 +171,29 @@ field, missing fields, empty strings, string subclasses and duplicates.
 Use the application's normal validation when the guard is absent or returns
 false. Other values in the records are outside the scope of this check.
 
+### Collecting distinct strings in order
+
+To gather a field for a batch lookup, use the optional native collector.
+It accepts repeated values and keeps the first occurrence of each string.
+
+```python
+try:
+    from msgspec_ext.json_guard import distinct_strings
+except ImportError:
+    distinct_strings = None
+
+rows = [{"id": "b"}, {"id": "a"}, {"id": "b"}]
+ids = distinct_strings(rows, "id") if distinct_strings is not None else None
+if ids is None:
+    ids = list(dict.fromkeys(row["id"] for row in rows))
+assert ids == ["b", "a"]
+```
+
+This example assumes valid records. The collector uses the same input
+requirements as `unique_strings` except for duplicates. It returns a new
+list, including an empty list for no records. A result of `None` leaves
+validation and error handling to the caller.
+
 ## Quick Start
 
 ### With BaseSettings (Environment Variables)
