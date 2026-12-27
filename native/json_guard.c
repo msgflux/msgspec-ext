@@ -222,6 +222,9 @@ static PyObject *distinct_strings(PyObject *self, PyObject *const *args,
 }
 
 static PyMethodDef methods[] = {
+    {"capture_indexed_maps", (PyCFunction)capture_indexed_maps, METH_FASTCALL,
+     "capture_indexed_maps(rows, records, tag, validator, field, budget, overhead, /)\n--\n\n"
+     "Validate indexed rows and retain a bounded batch in position order."},
     {"validate_indexed_maps", (PyCFunction)validate_indexed_maps, METH_FASTCALL,
      "validate_indexed_maps(rows, count, tag, validator, /)\n--\n\nValidate tagged map "
      "rows and return the first missing index or None."},

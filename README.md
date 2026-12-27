@@ -165,6 +165,42 @@ validator exceptions stop processing immediately. Supply the count from
 your bounded request and keep a normal validation path for installations
 without the native module.
 
+### Retaining validated rows within a byte budget
+
+The optional native helper `capture_indexed_maps` uses the same row format,
+tag and validator. Supply a bounded list or tuple of records in the desired
+output order. Each position must have an exact dictionary with a nonempty
+string identifier under the specified field.
+
+```python
+import msgspec
+from msgspec_ext.json_guard import capture_indexed_maps
+
+
+def reject_unknown(index, data):
+    raise ValueError(f"Unsupported frame at position {index}")
+
+
+records = [{"id": "first"}, {"id": "second"}]
+frame = msgspec.msgpack.encode([1, {"name": "job"}])
+rows = iter([(1, frame), (0, frame)])
+missing, remaining, items = capture_indexed_maps(
+    rows, records, 1, reject_unknown, "id", 4096, 96
+)
+assert missing is None and remaining > 0
+assert items == [(frame, "first", True), (frame, "second", True)]
+```
+
+The example retains references to the original validated payloads in record
+order. Each occurrence consumes `sys.getsizeof(payload)` plus
+`sys.getsizeof(identifier)` and the supplied overhead (96 bytes here).
+This estimates retained bytes, excluding temporary working memory.
+Both budget and overhead are nonnegative integers. Reaching the budget,
+an invalid identifier or a repeated position disables retention for the
+whole batch. Validation continues even after retention stops. The result
+then contains zero remaining bytes and `None` for items. A missing position
+also discards the batch and returns the first gap in the first result field.
+
 ### Copying flat Python containers
 
 Use the optional native helper to detach a shallow record without traversing
