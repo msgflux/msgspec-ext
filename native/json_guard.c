@@ -120,7 +120,12 @@ static PyObject *omit_string(PyObject *self, PyObject *const *args,
   Py_RETURN_FALSE;
 }
 
+#include "msgpack_guard.h"
+
 static PyMethodDef methods[] = {
+    {"msgpack_map", (PyCFunction)msgpack_map, METH_FASTCALL,
+     "msgpack_map(data, tag, /)\n--\n\nCheck a compact tagged MessagePack map "
+     "of JSON values."},
     {"omit_string", (PyCFunction)omit_string, METH_FASTCALL,
      "omit_string(buffer, encoded_key, /)\n--\n\nRemove a top-level string "
      "field from trusted compact JSON in place."},

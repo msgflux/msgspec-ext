@@ -95,6 +95,34 @@ and skips nested fields. It does not validate arbitrary JSON. A missing key,
 a non-string value or an exported buffer returns False without mutation.
 On success the bytearray is resized in place, so aliases see the change.
 
+### Checking tagged MessagePack maps
+
+When only validation is needed, the optional native guard can recognize a
+subset of MessagePack records without constructing the decoded tree.
+
+```python
+import msgspec
+
+try:
+    from msgspec_ext.json_guard import msgpack_map
+except ImportError:
+    msgpack_map = None
+
+data = msgspec.msgpack.encode([1, {"name": "job", "count": 2}])
+verified = msgpack_map is not None and msgpack_map(data, 1)
+```
+
+Here the second argument is the expected version tag. A true result proves
+the complete bytes object is a compact two-element array with that positive
+fixint tag (0 through 127) and a map. Nested values may contain ASCII text,
+integers, finite floats, booleans, nulls, arrays and maps with ASCII string
+keys. The guard checks representation only. It does not check application
+fields or key uniqueness.
+
+Use the normal decoder whenever the result is false. Valid records may
+fall back, including non-ASCII strings, other encodings of the envelope,
+and values deeper than 32 levels below the top-level map.
+
 ## Quick Start
 
 ### With BaseSettings (Environment Variables)

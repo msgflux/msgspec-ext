@@ -80,3 +80,52 @@ def test_omit_declines_without_mutating():
         assert view == b'{"id":"x"}'
     with pytest.raises(TypeError):
         guard.omit_string(bytes(buffer), key)
+
+
+@pytest.mark.parametrize("tag", [0, 1, 127])
+def test_tagged_map(tag):
+    data = msgspec.msgpack.encode(
+        [tag, {"values": [1.25, True, None, -128, 2**63], "nested": {"": "a" * 300}}]
+    )
+    assert guard.msgpack_map(data, tag)
+    for end in range(len(data)):
+        assert not guard.msgpack_map(data[:end], tag)
+    assert not guard.msgpack_map(data + b"x", tag)
+    for other in [tag + 1, -1, 128, 2**100, False]:
+        assert not guard.msgpack_map(data, other)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"x": b"binary"},
+        {1: "non-string key"},
+        {"text": "olá"},
+        {"x": float("nan")},
+        {"x": float("-inf")},
+        {"x": msgspec.msgpack.Ext(1, b"abc")},
+        {"nested": [{1: 0}]},
+    ],
+)
+def test_map_fallback(value):
+    assert not guard.msgpack_map(msgspec.msgpack.encode([1, value]), 1)
+
+
+def test_invalid_frames():
+    assert not guard.msgpack_map(bytearray(b"\x92\x01\x80"), 1)
+    for payload in [
+        b"\x90",
+        b"\x81\xa1x\xc1",
+        b"\x81\xa1x\xa1\xff",
+        b"\x81\xa1x\xca\x7f\x80\x00\x00",
+        b"\x81\xa1x" + b"\x91" * 40 + b"\xc0",
+        b"\xdf" + b"\xff" * 4,
+        b"\x81\xdb" + b"\xff" * 4,
+    ]:
+        assert not guard.msgpack_map(b"\x92\x01" + payload, 1)
+
+
+def test_long_strings_and_containers():
+    value = {str(i): list(range(256)) for i in range(17)}
+    value["text"] = "a" * 65536
+    assert guard.msgpack_map(msgspec.msgpack.encode([1, value]), 1)

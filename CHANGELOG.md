@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Optional native `json_guard.msgpack_map` for checking tagged JSON-compatible MessagePack maps without decoding a tree.
+
 ## [0.8.0] - 2026-12-26
 
 ### Added
