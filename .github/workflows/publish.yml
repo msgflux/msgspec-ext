@@ -79,6 +79,8 @@ jobs:
 
       - name: Build package
         run: uv build
+      - name: Build and test native Linux wheels
+        run: bash scripts/native-wheels.sh
 
       - name: Check package
         run: uv run twine check dist/*

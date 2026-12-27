@@ -153,3 +153,5 @@ ban-relative-imports = "all"
 "benchmark.py" = ["D", "S101", "S105", "T201", "PLC0415", "F841", "C901", "PLR0915"]
 "benchmark/**/*" = ["D", "S101", "S104", "S105", "T201", "F401", "S603", "S607", "PLC0415", "ARG001"]
 "test_readme_examples.py" = ["D", "S101", "T201", "PLR2004"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
