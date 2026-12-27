@@ -52,7 +52,78 @@ static PyObject *eligible(PyObject *self, PyObject *const *args, Py_ssize_t n) {
   int budget = 65536;
   return PyBool_FromLong(walk(args[0], path, &budget, 0, low, high));
 }
+/* Trusted compact encoder output only. Locate a top-level string member from
+   the right. Do not match object keys within arrays or nested objects. */
+static Py_ssize_t opening(const char *s, Py_ssize_t i) {
+  while (--i >= 0) {
+    const char *quote = memrchr(s, '"', i + 1);
+    if (!quote)
+      return -1;
+    i = quote - s;
+    Py_ssize_t j = i;
+    while (j && s[j - 1] == '\\')
+      --j;
+    if ((i - j) % 2 == 0)
+      return i;
+    i = j;
+  }
+  return -1;
+}
+
+static PyObject *omit_string(PyObject *self, PyObject *const *args,
+                             Py_ssize_t argc) {
+  if (argc != 2 || !PyByteArray_CheckExact(args[0]) ||
+      !PyBytes_CheckExact(args[1]))
+    return PyErr_Format(PyExc_TypeError,
+                        "expected bytearray and encoded bytes key");
+  PyObject *b = args[0];
+  if (((PyByteArrayObject *)b)->ob_exports)
+    Py_RETURN_FALSE;
+  char *s = PyByteArray_AS_STRING(b);
+  const char *key = PyBytes_AS_STRING(args[1]);
+  Py_ssize_t size = PyBytes_GET_SIZE(args[1]);
+  Py_ssize_t n = PyByteArray_GET_SIZE(b), depth = 0;
+  if (n < 2 || s[0] != '{' || s[n - 1] != '}' || size < 2 || size > n - 5)
+    Py_RETURN_FALSE;
+  for (Py_ssize_t i = n - 2; i > 0; i--) {
+    if (s[i] == '}' || s[i] == ']')
+      depth++;
+    else if (s[i] == '{' || s[i] == '[') {
+      if (!depth)
+        Py_RETURN_FALSE;
+      depth--;
+    } else if (s[i] == '"') {
+      Py_ssize_t end = i + 1;
+      i = opening(s, i);
+      if (i < 1)
+        Py_RETURN_FALSE;
+      if (depth || i < size + 2 || s[i - 1] != ':' || s[i - 2] != '"')
+        continue;
+      // Compare entire tokens, including quotes, to exclude escaped suffixes.
+      Py_ssize_t start = opening(s, i - 2);
+      if (start < 1)
+        Py_RETURN_FALSE;
+      if (i - 1 - start != size || memcmp(s + start, key, size))
+        continue;
+      if (s[start - 1] == ',')
+        start--;
+      else if (start == 1 && s[end] == ',')
+        end++;
+      else if (start != 1 || end != n - 1)
+        Py_RETURN_FALSE;
+      memmove(s + start, s + end, n - end);
+      if (PyByteArray_Resize(b, n - (end - start)) < 0)
+        return NULL;
+      Py_RETURN_TRUE;
+    }
+  }
+  Py_RETURN_FALSE;
+}
+
 static PyMethodDef methods[] = {
+    {"omit_string", (PyCFunction)omit_string, METH_FASTCALL,
+     "omit_string(buffer, encoded_key, /)\n--\n\nRemove a top-level string "
+     "field from trusted compact JSON in place."},
     {"eligible", (PyCFunction)eligible, METH_FASTCALL,
      "eligible(value, low, high, /)\n--\n\nCheck native JSON types and exclude "
      "non-ASCII values in the given length range."},

@@ -69,6 +69,32 @@ more than 64 nested containers and walks over 65536 values including
 repeated references. False means the caller should use its normal path.
 True does not guarantee encodability, for example with lone surrogates.
 
+### Removing a string field after encoding
+
+The optional native module can also remove a top-level string field from
+a private bytearray containing compact JSON produced by msgspec.
+
+```python
+import msgspec
+
+try:
+    from msgspec_ext.json_guard import omit_string
+except ImportError:
+    omit_string = None
+
+record = {"id": "a", "text": "hello"}
+buffer = bytearray(msgspec.json.encode(record))
+if omit_string is None or not omit_string(buffer, msgspec.json.encode("id")):
+    buffer = bytearray(msgspec.json.encode({"text": record["text"]}))
+```
+
+The example keeps the encoded text field and removes the id. Pass an encoded
+string key including its quotes. Only use freshly encoded objects with unique
+keys and exclusive ownership of the buffer. This operation scans backwards
+and skips nested fields. It does not validate arbitrary JSON. A missing key,
+a non-string value or an exported buffer returns False without mutation.
+On success the bytearray is resized in place, so aliases see the change.
+
 ## Quick Start
 
 ### With BaseSettings (Environment Variables)
