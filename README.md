@@ -123,6 +123,48 @@ Use the normal decoder whenever the result is false. Valid records may
 fall back, including other encodings of the envelope
 and values deeper than 32 levels below the top-level map.
 
+### Validating indexed MessagePack rows
+
+For a bounded batch such as a database cursor, the optional native helper
+can validate tagged maps and check coverage in one pass. It tracks one
+byte per expected position and consumes the iterator without accumulating
+a list of payloads.
+
+```python
+import msgspec
+
+try:
+    from msgspec_ext.json_guard import validate_indexed_maps
+except ImportError:
+    validate_indexed_maps = None
+
+
+def reject_unknown(index, data):
+    raise ValueError(f"Unsupported frame at position {index}")
+
+
+frame = msgspec.msgpack.encode([1, {"name": "job"}])
+if validate_indexed_maps is not None:
+    rows = iter([(2, frame), (0, frame)])
+    missing = validate_indexed_maps(rows, 3, 1, reject_unknown)
+    assert missing == 1
+```
+
+The example expects three positions and reports the first missing one.
+The result is `None` when all positions occur. Rows must be exact tuples
+of an integer index and a payload. Indices start at zero and must be less
+than the supplied count. Rows can arrive in any order, and every occurrence
+is checked even when indices repeat.
+
+The same compact format and tag limits as `msgpack_map` apply. For any payload
+outside that subset, the helper calls the validator with the index and
+payload. Return exactly `True` to accept it or raise an exception to reject
+it. This example rejects all such frames. An application supporting legacy
+formats can instead decode and validate them in this callback. Iterator and
+validator exceptions stop processing immediately. Supply the count from
+your bounded request and keep a normal validation path for installations
+without the native module.
+
 ### Copying flat Python containers
 
 Use the optional native helper to detach a shallow record without traversing

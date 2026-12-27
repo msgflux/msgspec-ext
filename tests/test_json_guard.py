@@ -257,3 +257,64 @@ def test_distinct_strings_keeps_first_key_and_order():
     assert guard.distinct_strings(rows, b"id") is None
     with pytest.raises(TypeError):
         guard.distinct_strings(rows)
+
+
+def test_indexed_maps_validate_every_occurrence_and_report_first_gap():
+    frame = msgspec.msgpack.encode([1, {"x": "ação"}])
+    seen = []
+
+    def validate(index, data):
+        seen.append((index, data))
+        return True
+
+    def rows():
+        yield 3, frame
+        yield 0, frame
+        yield 3, "legacy"
+        assert seen == [(3, "legacy")]
+        yield 4, frame[:-1]
+
+    assert guard.validate_indexed_maps(rows(), 5, 1, validate) == 1
+    assert seen == [(3, "legacy"), (4, frame[:-1])]
+    assert guard.validate_indexed_maps([], 0, 1, validate) is None
+    assert guard.validate_indexed_maps([], 1, 1, validate) == 0
+    assert guard.validate_indexed_maps([(1, frame), (0, frame)], 2, 1, validate) is None
+
+
+def test_indexed_maps_propagate_errors_without_reading_ahead():
+    def fail(index, data):
+        raise LookupError(index, data)
+
+    def invalid():
+        yield 0, b"bad"
+        raise AssertionError("read past rejected row")
+
+    def broken():
+        yield 0, msgspec.msgpack.encode([1, {}])
+        raise OSError("cursor failed")
+
+    with pytest.raises(LookupError):
+        guard.validate_indexed_maps(invalid(), 1, 1, fail)
+    with pytest.raises(OSError, match="cursor failed"):
+        guard.validate_indexed_maps(broken(), 1, 1, fail)
+    for result in (False, None, 1):
+        with pytest.raises(ValueError, match="True"):
+            guard.validate_indexed_maps(
+                invalid(), 1, 1, lambda *_args, value=result: value
+            )
+
+
+def test_indexed_maps_argument_checks():
+    for bad in [None, (), (0,), (True, b""), ("0", b"")]:
+        with pytest.raises(TypeError):
+            guard.validate_indexed_maps([bad], 1, 1, bool)
+    for index in [-1, 1, 2**100]:
+        with pytest.raises((IndexError, OverflowError)):
+            guard.validate_indexed_maps([(index, b"")], 1, 1, bool)
+    for count, tag in [(-1, 1), (1, -1), (1, 128), (1, True), (1, 2**100)]:
+        with pytest.raises(ValueError):
+            guard.validate_indexed_maps([], count, tag, bool)
+    with pytest.raises(OverflowError):
+        guard.validate_indexed_maps([], 2**100, 1, bool)
+    with pytest.raises(TypeError):
+        guard.validate_indexed_maps([], 1, 1, None)

@@ -222,6 +222,9 @@ static PyObject *distinct_strings(PyObject *self, PyObject *const *args,
 }
 
 static PyMethodDef methods[] = {
+    {"validate_indexed_maps", (PyCFunction)validate_indexed_maps, METH_FASTCALL,
+     "validate_indexed_maps(rows, count, tag, validator, /)\n--\n\nValidate tagged map "
+     "rows and return the first missing index or None."},
     {"distinct_strings", (PyCFunction)distinct_strings, METH_FASTCALL,
      "distinct_strings(records, field, /)\n--\n\nCollect distinct nonempty "
      "strings in first occurrence order, or return None."},
