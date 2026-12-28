@@ -572,3 +572,48 @@ def test_json_ascii_blocks_edge_cases():
     for text in ("á", "\ud800"):
         with pytest.raises(TypeError):
             guard.json_ascii_blocks((text,), 1)
+
+
+def test_string_identity_mask_matches_positions_without_equality():
+    text = "🌍" * 100
+    other = text.encode().decode()
+    assert other == text and other is not text
+    targets = (text, other, text)
+    assert guard.string_identity_mask([{other: [text]}, text], targets) == 5
+    assert guard.string_identity_mask(other, targets) == 2
+    assert guard.string_identity_mask(text, (text,) * 64) == (1 << 64) - 1
+    assert guard.string_identity_mask(text, ()) == 0
+
+
+def test_string_identity_mask_does_not_call_user_hooks():
+    class Custom(list):
+        def __iter__(self):
+            raise AssertionError
+
+    class Text(str):
+        __hash__ = None
+
+        def __eq__(self, other):
+            raise AssertionError
+
+    text = "target"
+    assert (
+        guard.string_identity_mask([Custom([text]), Text(text), (text,)], (text,)) == 0
+    )
+    assert guard.string_identity_mask(text, (Text(text),)) is None
+    assert guard.string_identity_mask(text, Custom([text])) is None
+
+
+def test_string_identity_mask_declines_incomplete_walks():
+    text = "target"
+    cycle = [text]
+    cycle.append(cycle)
+    assert guard.string_identity_mask(cycle, (text,)) is None
+    assert guard.string_identity_mask([text] * 65536, (text,)) is None
+    assert guard.string_identity_mask(text, (text,) * 65) is None
+    deep = [text]
+    for _ in range(64):
+        deep = [deep]
+    assert guard.string_identity_mask(deep, (text,)) is None
+    with pytest.raises(TypeError):
+        guard.string_identity_mask(text)
