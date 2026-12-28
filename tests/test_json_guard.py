@@ -462,3 +462,30 @@ def test_ascii_buffer_declines_non_ascii_and_subclasses():
 
     for value in (Text("hello"), "á", "😀", "\ud800", b"x", None):
         assert guard.ascii_buffer(value) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "".join(map(chr, range(128))),
+        "áäÿ",
+        "Ā中\u07ff\u0800\u2028\u2029\uffff",
+        '😀\U0010ffff\\\n\x00"𐀀',
+    ],
+)
+def test_json_string_size_matches_encoding(text):
+    for start in range(len(text) + 1):
+        for stop in (start, len(text)):
+            expected = msgspec.json.encode(text[start:stop])
+            assert guard.json_string_size(text, start, stop) == len(expected) - 2
+
+
+def test_json_string_size_rejects_invalid_ranges_and_surrogates():
+    for start, stop in [(-1, 1), (1, 0), (0, 4)]:
+        with pytest.raises(ValueError):
+            guard.json_string_size("abc", start, stop)
+    with pytest.raises(TypeError):
+        guard.json_string_size(b"hello", 0, 1)
+    assert guard.json_string_size("a\ud800b", 0, 3) is None
+    assert guard.json_string_size("a\ud800b", 2, 3) == 1

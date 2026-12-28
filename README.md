@@ -69,6 +69,32 @@ more than 64 nested containers and walks over 65536 values including
 repeated references. False means the caller should use its normal path.
 True does not guarantee encodability, for example with lone surrogates.
 
+### Measuring escaped JSON text
+
+The optional `json_string_size(text, start, stop)` helper counts UTF-8 bytes
+between the quotes of a JSON string, using the escaping rules of the default
+msgspec JSON encoder. It reads the original Python string without allocating
+a substring or populating a UTF-8 cache. Offsets count Python characters
+and must satisfy `0 <= start <= stop <= len(text)`.
+
+```python
+import msgspec
+
+try:
+    from msgspec_ext.json_guard import json_string_size
+except ImportError:
+    json_string_size = None
+
+text = 'Hello, "世界"'
+count = json_string_size(text, 0, len(text)) if json_string_size else None
+size = len(msgspec.json.encode(text)) if count is None else count + 2
+```
+
+The example includes both quotes in the final byte count. A surrogate in
+the requested range returns `None` so the encoder can report invalid input.
+For large strings, callers can count consecutive ranges and add the two
+quotes once.
+
 ### Borrowing ASCII text as UTF-8 bytes
 
 The optional `ascii_buffer` helper exposes an exact ASCII string as a
