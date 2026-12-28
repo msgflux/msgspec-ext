@@ -671,3 +671,34 @@ def test_project_map_prefix_rejects_hooks_and_invalid_rules():
             project([], "kind", bad)
     with pytest.raises(TypeError):
         project((), "kind", rules)
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 4, 5, 6, 15, 16, 20, 21, 22, 64, 65536])
+def test_json_utf8_blocks_exact_boundaries(width):
+    import json
+
+    parts = [b"["]
+    for suffix in ["x", "á", "中", "😄"]:
+        if len(parts) > 1:
+            parts.append(b",")
+        parts.append("".join("a" * i + suffix + '\n"\\\x00' for i in range(33)))
+    parts.extend([b",", "", b"]"])
+    expected = b"".join(
+        part if type(part) is bytes else json.dumps(part, ensure_ascii=False).encode()
+        for part in parts
+    )
+    it = guard.json_utf8_blocks(tuple(parts), width)
+    parts.clear()
+    assert list(it) == [expected[i : i + width] for i in range(0, len(expected), width)]
+
+
+@pytest.mark.parametrize("surrogate", ["\ud800", "\udfff"])
+def test_json_utf8_blocks_reject_surrogates_lazily(surrogate):
+    it = guard.json_utf8_blocks((b"123", "a" * 31 + surrogate + "b" * 32), 3)
+    assert next(it) == b"123"
+    with pytest.raises(UnicodeEncodeError) as exc:
+        list(it)
+    assert exc.value.start == 31
+    assert list(it) == []
+    with pytest.raises(TypeError):
+        guard.json_utf8_blocks((bytearray(),), 3)

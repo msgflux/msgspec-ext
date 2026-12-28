@@ -147,8 +147,22 @@ else:
 Each block contains eight bytes except for a possibly shorter final block.
 A boundary can split an escape. Consume the blocks in order, and create
 a fresh iterator to replay them. The iterator retains the tuple for its
-lifetime. For Unicode strings, use the regular JSON encoder or pass its
-quoted bytes as a fragment.
+lifetime. For Unicode strings, the optional `json_utf8_blocks` iterator has
+the same interface and accepts exact Python strings of any storage width.
+
+```python
+from msgspec_ext.json_guard import json_utf8_blocks
+
+parts = (b'{"text":', "Olá 🌍", b"}")
+body = b"".join(json_utf8_blocks(parts, 3))
+assert body == '{"text":"Olá 🌍"}'.encode()
+```
+
+The example joins blocks to verify the body. When uploading, send each
+block as bytes. A block can end inside a UTF-8 character or a JSON escape.
+Unpaired surrogates in strings raise `UnicodeEncodeError` during iteration.
+Raw bytes are copied unchanged. Use the ordinary JSON encoder if the
+native function is unavailable.
 
 ### Borrowing ASCII text as UTF-8 bytes
 
