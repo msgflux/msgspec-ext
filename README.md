@@ -377,6 +377,38 @@ tuple of up to 64 exact strings. Invalid targets, cycles, more than 64
 container levels or more than 65,536 visited nodes return `None` so the
 caller can use a fallback. A zero mask means no match.
 
+### Projecting a prefix of tagged records
+
+On supported native builds, select ordered string fields until the first
+record that needs application-specific handling.
+
+```python
+try:
+    from msgspec_ext.json_guard import project_map_prefix
+except ImportError:
+    project_map_prefix = None
+
+records = [{"kind": "note", "body": "Olá"}, {"kind": "marker"}, {"kind": "other"}]
+rules = {"note": (("body",), ("attachment",), ()), "marker": ((), (), ())}
+consumed, rows = (0, [])
+if project_map_prefix is not None:
+    consumed, rows = project_map_prefix(records, "kind", rules)
+remaining = records[consumed:]
+```
+
+The native call returns two consumed records and one fresh dictionary
+containing the body. Resume normal processing at the unknown tag. Each rule
+contains three tuples of field names in order. The first selects exact
+string values for output, the second forbids keys even if their value is
+`None`, and the third requires nonempty strings. Empty output fields skip
+a matching record. Missing selected fields, non-string values for selected
+fields, and unsupported records end the prefix without consuming that record.
+
+Supply an exact list, an exact string tag field and an exact dictionary
+mapping strings to triples of string tuples. Invalid arguments raise
+`TypeError`. Records must be exact dictionaries with exact string keys.
+Do not mutate the input during projection.
+
 ### Checking a unique string field
 
 Use the optional guard to recognize records with distinct nonempty string

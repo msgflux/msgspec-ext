@@ -648,7 +648,111 @@ static PyObject *json_ascii_blocks(PyObject *self, PyObject *const *args,
   return (PyObject *)it;
 }
 
+/* Every lookup below uses an exact string in a map of exact string keys.
+   Do not call arbitrary __eq__ on an unrelated key with the same hash. */
+static int plain_keys(PyObject *map) {
+  if (!PyDict_CheckExact(map))
+    return 0;
+  Py_ssize_t pos = 0;
+  PyObject *key, *value;
+  while (PyDict_Next(map, &pos, &key, &value))
+    if (!PyUnicode_CheckExact(key))
+      return 0;
+  return 1;
+}
+
+static int projection_rules(PyObject *rules) {
+  Py_ssize_t pos = 0;
+  PyObject *key, *spec;
+  while (PyDict_Next(rules, &pos, &key, &spec)) {
+    if (!PyUnicode_CheckExact(key) || !PyTuple_CheckExact(spec) ||
+        PyTuple_GET_SIZE(spec) != 3)
+      return 0;
+    for (int i = 0; i < 3; i++) {
+      PyObject *names = PyTuple_GET_ITEM(spec, i);
+      if (!PyTuple_CheckExact(names))
+        return 0;
+      for (Py_ssize_t j = 0; j < PyTuple_GET_SIZE(names); j++)
+        if (!PyUnicode_CheckExact(PyTuple_GET_ITEM(names, j)))
+          return 0;
+    }
+  }
+  return 1;
+}
+
+static int project_row(PyObject *item, PyObject *tag, PyObject *rules,
+                       PyObject *row) {
+  if (!plain_keys(item))
+    return 0;
+  PyObject *kind = PyDict_GetItemWithError(item, tag);
+  if (!kind || !PyUnicode_CheckExact(kind))
+    return 0;
+  PyObject *spec = PyDict_GetItemWithError(rules, kind);
+  if (!spec)
+    return 0;
+  PyObject *fields = PyTuple_GET_ITEM(spec, 0);
+  PyObject *excluded = PyTuple_GET_ITEM(spec, 1);
+  PyObject *nonempty = PyTuple_GET_ITEM(spec, 2);
+  for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(excluded); i++)
+    if (PyDict_GetItemWithError(item, PyTuple_GET_ITEM(excluded, i)))
+      return 0;
+  for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(nonempty); i++) {
+    PyObject *v = PyDict_GetItemWithError(item, PyTuple_GET_ITEM(nonempty, i));
+    if (!v || !PyUnicode_CheckExact(v) || !PyUnicode_GET_LENGTH(v))
+      return 0;
+  }
+  for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(fields); i++) {
+    PyObject *name = PyTuple_GET_ITEM(fields, i);
+    PyObject *v = PyDict_GetItemWithError(item, name);
+    if (!v || !PyUnicode_CheckExact(v) || PyDict_SetItem(row, name, v) < 0)
+      return 0;
+  }
+  return 1;
+}
+
+static PyObject *project_map_prefix(PyObject *self, PyObject *const *args,
+                                    Py_ssize_t argc) {
+  if (argc != 3 || !PyList_CheckExact(args[0]) ||
+      !PyUnicode_CheckExact(args[1]) || !plain_keys(args[2]))
+    return PyErr_Format(PyExc_TypeError, "expected list, str and dict");
+  PyObject *items = args[0];
+  Py_ssize_t stop = PyList_GET_SIZE(items), i = 0;
+  /* Snapshot the rule table. Tuples and exact strings are immutable. */
+  PyObject *rules = PyDict_Copy(args[2]);
+  if (!rules)
+    return NULL;
+  if (!projection_rules(rules)) {
+    Py_DECREF(rules);
+    return PyErr_Format(PyExc_TypeError, "expected string tags and three tuples of strings per rule");
+  }
+  PyObject *out = PyList_New(0), *row = NULL, *result = NULL;
+  if (!out)
+    goto done;
+  for (; i < stop; i++) {
+    /* Allocate before borrowing from the list. GC may run finalizers. */
+    if (!row && !(row = PyDict_New()))
+      goto done;
+    if (i >= PyList_GET_SIZE(items) ||
+        !project_row(PyList_GET_ITEM(items, i), args[1], rules, row))
+      break;
+    if (PyDict_GET_SIZE(row)) {
+      if (PyList_Append(out, row) < 0)
+        goto done;
+      Py_CLEAR(row);
+    }
+  }
+  if (!PyErr_Occurred())
+    result = Py_BuildValue("nO", i, out);
+done:
+  Py_XDECREF(row);
+  Py_XDECREF(out);
+  Py_DECREF(rules);
+  return result;
+}
+
 static PyMethodDef methods[] = {
+    {"project_map_prefix", (PyCFunction)project_map_prefix, METH_FASTCALL,
+     "project_map_prefix(records, tag, rules, /)\n--\n\nProject a prefix of tagged string maps and return (consumed, rows)."},
     {"json_ascii_blocks", (PyCFunction)json_ascii_blocks, METH_FASTCALL,
      "json_ascii_blocks(parts, block_size, /)\n--\n\nStream raw bytes and quoted "
      "ASCII strings into fixed-size bytes blocks."},

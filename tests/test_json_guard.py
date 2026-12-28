@@ -617,3 +617,57 @@ def test_string_identity_mask_declines_incomplete_walks():
     assert guard.string_identity_mask(deep, (text,)) is None
     with pytest.raises(TypeError):
         guard.string_identity_mask(text)
+
+
+def test_project_map_prefix_orders_fields_skips_and_stops():
+    project = guard.project_map_prefix
+    rules = {
+        "keep": (("value", "kind"), ("extra",), ("id",)),
+        "skip": ((), ("state",), ()),
+    }
+    item = {"kind": "keep", "id": "ação", "value": ""}
+    rows = [{"kind": "skip"}, item, item, {"kind": "skip", "state": None}, item]
+    consumed, result = project(rows, "kind", rules)
+    assert consumed == 3
+    assert result == [{"value": "", "kind": "keep"}] * 2
+    assert list(result[0]) == ["value", "kind"]
+    result[0]["value"] = "changed"
+    assert result[1]["value"] == item["value"] == ""
+    for bad in (
+        None,
+        {},
+        {"kind": "other"},
+        dict(item, extra=None),
+        dict(item, id=""),
+        dict(item, value=[]),
+        {"kind": "keep", "id": "x"},
+    ):
+        assert project([item, bad, item], "kind", rules) == (1, [result[1]])
+    assert project([], "kind", rules) == (0, [])
+
+
+def test_project_map_prefix_rejects_hooks_and_invalid_rules():
+    class Key(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            raise AssertionError
+
+    project = guard.project_map_prefix
+    rules = {"keep": (("value",), (), ())}
+    for row in (
+        {Key("kind"): "keep"},
+        {"kind": Key("keep")},
+        {"kind": "keep", "value": Key("x")},
+    ):
+        assert project([row], "kind", rules) == (0, [])
+    for bad in (
+        {Key("keep"): ((), (), ())},
+        {"keep": ()},
+        {"keep": ([], (), ())},
+        {"keep": ((1,), (), ())},
+    ):
+        with pytest.raises(TypeError):
+            project([], "kind", bad)
+    with pytest.raises(TypeError):
+        project((), "kind", rules)
