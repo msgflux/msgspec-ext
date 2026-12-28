@@ -120,6 +120,36 @@ This escapes the selected text, including both literal quote characters.
 For streaming, put one pair of JSON quotes around the entire sequence of
 fragments. Bound each range since a control character may need six bytes.
 
+### Streaming JSON blocks
+
+The optional `json_ascii_blocks(parts, block_size)` iterator copies exact
+`bytes` fragments verbatim and quotes and escapes exact ASCII strings.
+Pass a tuple of these immutable values and a positive byte limit. Supply
+only trusted, pre-serialized JSON syntax as bytes. The helper does not
+validate raw fragments or insert separators.
+
+```python
+import msgspec
+
+try:
+    from msgspec_ext.json_guard import json_ascii_blocks
+except ImportError:
+    json_ascii_blocks = None
+
+parts = (b'{"text":', 'say "hello"', b'}')
+if json_ascii_blocks is not None:
+    blocks = json_ascii_blocks(parts, 8)
+else:
+    data = b"".join(p if type(p) is bytes else msgspec.json.encode(p) for p in parts)
+    blocks = (data[i : i + 8] for i in range(0, len(data), 8))
+```
+
+Each block contains eight bytes except for a possibly shorter final block.
+A boundary can split an escape. Consume the blocks in order, and create
+a fresh iterator to replay them. The iterator retains the tuple for its
+lifetime. For Unicode strings, use the regular JSON encoder or pass its
+quoted bytes as a fragment.
+
 ### Borrowing ASCII text as UTF-8 bytes
 
 The optional `ascii_buffer` helper exposes an exact ASCII string as a
