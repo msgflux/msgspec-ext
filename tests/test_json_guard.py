@@ -387,3 +387,38 @@ def test_capture_records_snapshot_and_size_error():
 
     with pytest.raises(RuntimeError, match="size"):
         guard.capture_indexed_maps([(0, Invalid())], records, 1, mutate, "id", 1024, 0)
+
+
+def test_eligible_text_indices_only_collects_direct_fields():
+    records = [
+        {"body": "á"},
+        {"body": "😃á"},
+        {"nested": {"body": "long"}},
+        [{"body": "long"}],
+        "long",
+        {"body": ["long"]},
+        {"body": "long"},
+    ]
+    payload = {"other": records, "items": records}
+    assert guard.eligible_text_indices(payload, "items", "body", 2) == (1, 6)
+    assert guard.eligible_text_indices(payload, "absent", "body", 1) == ()
+    assert guard.eligible_text_indices(payload, "items", "body", 5) == ()
+
+
+def test_eligible_text_indices_bounds_and_validation():
+    match = {"body": "x"}
+    payload = {"items": [match] * 64}
+    scan = guard.eligible_text_indices
+    assert scan(payload, "items", "body", 1) == tuple(range(64))
+    payload["items"].append(match)
+    assert scan(payload, "items", "body", 1) is None
+    for invalid in (object(), float("nan"), (1,), {1: "x"}, [None] * 65536):
+        assert scan({"items": [match], "tail": invalid}, "items", "body", 1) is None
+    cycle = {}
+    cycle["items"] = [cycle]
+    assert scan(cycle, "items", "body", 1) is None
+    assert scan([], "items", "body", 1) is None
+    with pytest.raises(ValueError):
+        scan({}, "items", "body", -1)
+    with pytest.raises(TypeError):
+        scan({}, "items", None, 1)
