@@ -69,6 +69,29 @@ more than 64 nested containers and walks over 65536 values including
 repeated references. False means the caller should use its normal path.
 True does not guarantee encodability, for example with lone surrogates.
 
+### Borrowing ASCII text as UTF-8 bytes
+
+The optional `ascii_buffer` helper exposes an exact ASCII string as a
+read-only buffer without copying its payload. It returns `None` for other
+inputs, including non-ASCII text and string subclasses.
+
+```python
+from zlib import crc32
+
+try:
+    from msgspec_ext.json_guard import ascii_buffer
+except ImportError:
+    ascii_buffer = None
+
+text = "record 42"
+buffer = ascii_buffer(text) if ascii_buffer is not None else None
+checksum = crc32(text.encode() if buffer is None else buffer)
+```
+
+This computes the same checksum as encoding the string as UTF-8 first.
+The buffer and any views of it keep the original string alive. Use them
+only for the duration of the operation to avoid retaining large strings.
+
 ### Finding large text fields during validation
 
 `eligible_text_indices` validates a plain dictionary with the same limits as

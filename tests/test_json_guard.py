@@ -422,3 +422,43 @@ def test_eligible_text_indices_bounds_and_validation():
         scan({}, "items", "body", -1)
     with pytest.raises(TypeError):
         scan({}, "items", None, 1)
+
+
+@pytest.mark.parametrize(
+    "text", ["", "a\x00b", "x" * 4096], ids=["empty", "nul", "long"]
+)
+def test_ascii_buffer_read_only(text):
+    exported = guard.ascii_buffer(text)
+    with memoryview(exported) as view:
+        assert view.readonly
+        assert view.tobytes() == text.encode()
+        with pytest.raises(TypeError):
+            view[:] = text.encode()
+    with pytest.raises(TypeError):
+        type(exported)()
+
+
+def test_ascii_buffer_owns_text_until_last_view_released():
+    import sys
+
+    text = "".join(["prefix", "suffix"] * 100)
+    before = sys.getrefcount(text)
+    exported = guard.ascii_buffer(text)
+    assert sys.getrefcount(text) == before + 1
+    first = memoryview(exported)
+    second = first[1:]
+    del exported
+    first.release()
+    assert sys.getrefcount(text) == before + 1
+    assert second == text.encode()[1:]
+    second.release()
+    assert sys.getrefcount(text) == before
+
+
+def test_ascii_buffer_declines_non_ascii_and_subclasses():
+    class Text(str):
+        def encode(self):
+            raise AssertionError
+
+    for value in (Text("hello"), "á", "😀", "\ud800", b"x", None):
+        assert guard.ascii_buffer(value) is None
