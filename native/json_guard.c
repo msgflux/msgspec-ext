@@ -279,7 +279,48 @@ static PyObject *distinct_strings(PyObject *self, PyObject *const *args,
   return result;
 }
 
+/* Exact ASCII strings have immutable one-byte storage identical to UTF-8.
+   Each exported buffer keeps this owner alive, including across GIL release. */
+typedef struct {
+  PyObject_HEAD
+  PyObject *text;
+} AsciiBuffer;
+
+static int ascii_getbuffer(PyObject *self, Py_buffer *view, int flags) {
+  PyObject *text = ((AsciiBuffer *)self)->text;
+  return PyBuffer_FillInfo(view, self, PyUnicode_DATA(text),
+                           PyUnicode_GET_LENGTH(text), 1, flags);
+}
+
+static void ascii_dealloc(PyObject *self) {
+  Py_DECREF(((AsciiBuffer *)self)->text);
+  PyObject_Del(self);
+}
+
+static PyBufferProcs ascii_buffers = {.bf_getbuffer = ascii_getbuffer};
+static PyTypeObject AsciiBufferType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "msgspec_ext.json_guard._AsciiBuffer",
+    .tp_basicsize = sizeof(AsciiBuffer),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .tp_as_buffer = &ascii_buffers,
+    .tp_dealloc = ascii_dealloc,
+};
+
+static PyObject *ascii_buffer(PyObject *self, PyObject *text) {
+  if (!PyUnicode_CheckExact(text) || !PyUnicode_IS_ASCII(text))
+    Py_RETURN_NONE;
+  AsciiBuffer *owner = PyObject_New(AsciiBuffer, &AsciiBufferType);
+  if (owner == NULL)
+    return NULL;
+  owner->text = Py_NewRef(text);
+  return (PyObject *)owner;
+}
+
 static PyMethodDef methods[] = {
+    {"ascii_buffer", ascii_buffer, METH_O,
+     "ascii_buffer(text, /)\n--\n\nExport exact ASCII strings as read-only "
+     "UTF-8 buffers without copying, or return None."},
     {"capture_indexed_maps", (PyCFunction)capture_indexed_maps, METH_FASTCALL,
      "capture_indexed_maps(rows, records, tag, validator, field, budget, overhead, /)\n--\n\n"
      "Validate indexed rows and retain a bounded batch in position order."},
@@ -310,4 +351,8 @@ static PyMethodDef methods[] = {
     {NULL}};
 static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "json_guard", NULL,
                                     -1, methods};
-PyMODINIT_FUNC PyInit_json_guard(void) { return PyModule_Create(&module); }
+PyMODINIT_FUNC PyInit_json_guard(void) {
+  if (PyType_Ready(&AsciiBufferType) < 0)
+    return NULL;
+  return PyModule_Create(&module);
+}
