@@ -7,14 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-28
+
 ### Added
-- Optional native `json_guard.string_identity_mask` for bounded identity checks in plain lists and dictionary values.
-- Optional native `json_guard.capture_indexed_maps` for bounded retention of validated rows in record order.
+- Optional native `json_guard.validate_indexed_maps` and `capture_indexed_maps` for streamed MessagePack validation and bounded retention of matching rows.
+- Optional native `json_guard.eligible_text_indices` and `string_identity_mask` for selecting long text fields and locating exact string objects in nested records.
+- Optional native `json_guard.ascii_buffer` for read-only access to ASCII strings without copying.
+- Optional native `json_guard.json_string_size`, `escape_ascii` and `json_ascii_blocks` for measuring escaped JSON strings, escaping ASCII ranges and streaming immutable JSON blocks.
 
 ## [0.11.0] - 2026-12-27
-
-### Added
-- Optional native `json_guard.validate_indexed_maps` for streamed MessagePack validation and missing position detection.
 
 ### Added
 - Optional native `json_guard.distinct_strings` for ordered string field collection.
