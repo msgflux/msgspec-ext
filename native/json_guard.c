@@ -1,5 +1,6 @@
 #include <Python.h>
 #include <math.h>
+#include <stdint.h>
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -42,6 +43,68 @@ static int walk(PyObject *v, PyObject **path, int *budget, int depth,
         return 0;
   }
   return 1;
+}
+
+/* Unlike eligible(), this search ignores opaque leaves and mapping keys.
+   Compare live references only, never hashes, equality or string contents. */
+typedef struct {
+  PyObject *targets;
+  PyObject *path[LIMIT];
+  Py_ssize_t shortest;
+  uint64_t mask;
+  int budget;
+} StringSearch;
+
+static int find_strings(PyObject *v, StringSearch *s, int depth) {
+  if (--s->budget < 0)
+    return 0;
+  if (PyUnicode_CheckExact(v)) {
+    if (PyUnicode_GET_LENGTH(v) >= s->shortest)
+      for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(s->targets); i++)
+        if (v == PyTuple_GET_ITEM(s->targets, i))
+          s->mask |= UINT64_C(1) << i;
+    return 1;
+  }
+  if (!PyList_CheckExact(v) && !PyDict_CheckExact(v))
+    return 1;
+  if (depth == LIMIT)
+    return 0;
+  for (int i = 0; i < depth; i++)
+    if (s->path[i] == v)
+      return 0;
+  s->path[depth] = v;
+  if (PyList_CheckExact(v)) {
+    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(v); i++)
+      if (!find_strings(PyList_GET_ITEM(v, i), s, depth + 1))
+        return 0;
+  } else {
+    Py_ssize_t pos = 0;
+    PyObject *key, *value;
+    while (PyDict_Next(v, &pos, &key, &value))
+      if (!find_strings(value, s, depth + 1))
+        return 0;
+  }
+  return 1;
+}
+
+static PyObject *string_identity_mask(PyObject *self, PyObject *const *args,
+                                      Py_ssize_t n) {
+  if (n != 2)
+    return PyErr_Format(PyExc_TypeError, "expected value, targets");
+  if (!PyTuple_CheckExact(args[1]) || PyTuple_GET_SIZE(args[1]) > 64)
+    Py_RETURN_NONE;
+  StringSearch s = {.targets = args[1], .shortest = PY_SSIZE_T_MAX,
+                    .budget = WALK_BUDGET};
+  for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(s.targets); i++) {
+    PyObject *text = PyTuple_GET_ITEM(s.targets, i);
+    if (!PyUnicode_CheckExact(text))
+      Py_RETURN_NONE;
+    if (PyUnicode_GET_LENGTH(text) < s.shortest)
+      s.shortest = PyUnicode_GET_LENGTH(text);
+  }
+  if (!find_strings(args[0], &s, 0))
+    Py_RETURN_NONE;
+  return PyLong_FromUnsignedLongLong(s.mask);
 }
 
 static PyObject *eligible(PyObject *self, PyObject *const *args, Py_ssize_t n) {
@@ -604,6 +667,8 @@ static PyMethodDef methods[] = {
     {"validate_indexed_maps", (PyCFunction)validate_indexed_maps, METH_FASTCALL,
      "validate_indexed_maps(rows, count, tag, validator, /)\n--\n\nValidate tagged map "
      "rows and return the first missing index or None."},
+    {"string_identity_mask", (PyCFunction)string_identity_mask, METH_FASTCALL,
+     "string_identity_mask(value, targets, /)\n--\n\nMatch exact strings by identity in plain lists and dict values."},
     {"distinct_strings", (PyCFunction)distinct_strings, METH_FASTCALL,
      "distinct_strings(records, field, /)\n--\n\nCollect distinct nonempty "
      "strings in first occurrence order, or return None."},

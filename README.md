@@ -356,6 +356,27 @@ This is a Python copy operation. It preserves non-finite floats and bytes
 and makes no guarantee about JSON encodability. Nested containers and
 subclasses return None without invoking custom copy hooks.
 
+### Finding strings by identity
+
+The optional native helper reports which target objects are present in a
+tree. Bit zero corresponds to the first target. Equal text in a separate
+object does not match.
+
+```python
+from msgspec_ext.json_guard import string_identity_mask
+
+text = "history " * 100
+targets = (text, text.encode().decode(), text)
+mask = string_identity_mask([{"content": text}], targets)
+assert mask == 0b101
+```
+
+The search checks exact strings and descends through plain lists and dict
+values. Keys, subclasses and other containers are ignored. Supply an exact
+tuple of up to 64 exact strings. Invalid targets, cycles, more than 64
+container levels or more than 65,536 visited nodes return `None` so the
+caller can use a fallback. A zero mask means no match.
+
 ### Checking a unique string field
 
 Use the optional guard to recognize records with distinct nonempty string

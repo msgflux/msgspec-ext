@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Optional native `json_guard.string_identity_mask` for bounded identity checks in plain lists and dictionary values.
 - Optional native `json_guard.capture_indexed_maps` for bounded retention of validated rows in record order.
 
 ## [0.11.0] - 2026-12-27
