@@ -317,7 +317,53 @@ static PyObject *ascii_buffer(PyObject *self, PyObject *text) {
   return (PyObject *)owner;
 }
 
+/* Additional UTF-8 bytes for a JSON string with ensure_ascii disabled.
+   Control codes use six bytes except the five two-byte short escapes. */
+static const unsigned char escape_extra[128] = {
+    5, 5, 5, 5, 5, 5, 5, 5, 1, 1, 1, 5, 1, 1, 5, 5,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    ['"'] = 1, ['\\'] = 1,
+};
+
+static PyObject *json_string_size(PyObject *self, PyObject *const *args,
+                                  Py_ssize_t argc) {
+  if (argc != 3 || !PyUnicode_CheckExact(args[0]) ||
+      !PyLong_CheckExact(args[1]) || !PyLong_CheckExact(args[2]))
+    return PyErr_Format(PyExc_TypeError, "expected text, start and stop");
+  Py_ssize_t start = PyLong_AsSsize_t(args[1]);
+  if (PyErr_Occurred())
+    return NULL;
+  Py_ssize_t stop = PyLong_AsSsize_t(args[2]);
+  if (PyErr_Occurred())
+    return NULL;
+  PyObject *text = args[0];
+  if (start < 0 || stop < start || stop > PyUnicode_GET_LENGTH(text))
+    return PyErr_Format(PyExc_ValueError, "invalid text range");
+  if (stop - start > PY_SSIZE_T_MAX / 6)
+    return PyErr_Format(PyExc_OverflowError, "text range too large");
+
+  Py_ssize_t size = stop - start;
+  if (PyUnicode_IS_ASCII(text)) {
+    const Py_UCS1 *data = PyUnicode_1BYTE_DATA(text);
+    for (Py_ssize_t i = start; i < stop; i++)
+      size += escape_extra[data[i]];
+  } else {
+    int kind = PyUnicode_KIND(text);
+    void *data = PyUnicode_DATA(text);
+    for (Py_ssize_t i = start; i < stop; i++) {
+      Py_UCS4 c = PyUnicode_READ(kind, data, i);
+      if (c >= 0xd800 && c <= 0xdfff)
+        Py_RETURN_NONE;
+      size += c < 128 ? escape_extra[c] : 1 + (c >= 0x800) + (c >= 0x10000);
+    }
+  }
+  return PyLong_FromSsize_t(size);
+}
+
 static PyMethodDef methods[] = {
+    {"json_string_size", (PyCFunction)json_string_size, METH_FASTCALL,
+     "json_string_size(text, start, stop, /)\n--\n\nCount escaped UTF-8 bytes "
+     "excluding quotes, or return None for surrogates."},
     {"ascii_buffer", ascii_buffer, METH_O,
      "ascii_buffer(text, /)\n--\n\nExport exact ASCII strings as read-only "
      "UTF-8 buffers without copying, or return None."},
