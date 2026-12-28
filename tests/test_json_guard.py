@@ -489,3 +489,32 @@ def test_json_string_size_rejects_invalid_ranges_and_surrogates():
         guard.json_string_size(b"hello", 0, 1)
     assert guard.json_string_size("a\ud800b", 0, 3) is None
     assert guard.json_string_size("a\ud800b", 2, 3) == 1
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "".join(map(chr, range(128))) * 17,
+        "\x00" * 10922,
+        "a" * 65536,
+        ("a" * 15 + '"\\\b\f\n\r\t') * 321,
+    ],
+    ids=["empty", "ascii", "expansion", "literal", "short-escapes"],
+)
+def test_escape_ascii_ranges_match_json_encoder(text):
+    for start in range(min(32, len(text)) + 1):
+        for length in (0, 1, 15, 16, 17, 31, 32, 33, len(text)):
+            stop = min(start + length, len(text))
+            expected = msgspec.json.encode(text[start:stop])[1:-1]
+            assert guard.escape_ascii(text, start, stop) == expected
+
+
+def test_escape_ascii_declines_unicode_and_checks_bounds():
+    assert guard.escape_ascii("abcá", 0, 3) is None
+    assert guard.escape_ascii("\ud800", 0, 1) is None
+    for start, stop in [(-1, 1), (1, 0), (0, 4)]:
+        with pytest.raises(ValueError):
+            guard.escape_ascii("abc", start, stop)
+    with pytest.raises(TypeError):
+        guard.escape_ascii(b"hello", 0, 1)

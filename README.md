@@ -95,6 +95,31 @@ the requested range returns `None` so the encoder can report invalid input.
 For large strings, callers can count consecutive ranges and add the two
 quotes once.
 
+### Escaping an ASCII range
+
+The optional `escape_ascii(text, start, stop)` helper returns escaped JSON
+bytes without the surrounding quotes. It reads the selected range directly
+from an ASCII string. The same bounds as `json_string_size` apply. If the
+original string contains any non-ASCII character, the helper returns `None`.
+
+```python
+import msgspec
+
+try:
+    from msgspec_ext.json_guard import escape_ascii
+except ImportError:
+    escape_ascii = None
+
+text = 'log: "hello"'
+part = escape_ascii(text, 5, len(text)) if escape_ascii else None
+if part is None:
+    part = msgspec.json.encode(text[5:])[1:-1]
+```
+
+This escapes the selected text, including both literal quote characters.
+For streaming, put one pair of JSON quotes around the entire sequence of
+fragments. Bound each range since a control character may need six bytes.
+
 ### Borrowing ASCII text as UTF-8 bytes
 
 The optional `ascii_buffer` helper exposes an exact ASCII string as a

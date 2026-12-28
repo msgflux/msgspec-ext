@@ -1,5 +1,8 @@
 #include <Python.h>
 #include <math.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #define LIMIT 64
 #define WALK_BUDGET 65536
 #define MATCH_LIMIT 64
@@ -325,23 +328,36 @@ static const unsigned char escape_extra[128] = {
     ['"'] = 1, ['\\'] = 1,
 };
 
+static int json_range(PyObject *const *args, Py_ssize_t argc,
+                      Py_ssize_t *start, Py_ssize_t *stop) {
+  if (argc != 3 || !PyUnicode_CheckExact(args[0]) ||
+      !PyLong_CheckExact(args[1]) || !PyLong_CheckExact(args[2])) {
+    PyErr_SetString(PyExc_TypeError, "expected text, start and stop");
+    return 0;
+  }
+  *start = PyLong_AsSsize_t(args[1]);
+  if (PyErr_Occurred())
+    return 0;
+  *stop = PyLong_AsSsize_t(args[2]);
+  if (PyErr_Occurred())
+    return 0;
+  if (*start < 0 || *stop < *start || *stop > PyUnicode_GET_LENGTH(args[0])) {
+    PyErr_SetString(PyExc_ValueError, "invalid text range");
+    return 0;
+  }
+  if (*stop - *start > PY_SSIZE_T_MAX / 6) {
+    PyErr_SetString(PyExc_OverflowError, "text range too large");
+    return 0;
+  }
+  return 1;
+}
+
 static PyObject *json_string_size(PyObject *self, PyObject *const *args,
                                   Py_ssize_t argc) {
-  if (argc != 3 || !PyUnicode_CheckExact(args[0]) ||
-      !PyLong_CheckExact(args[1]) || !PyLong_CheckExact(args[2]))
-    return PyErr_Format(PyExc_TypeError, "expected text, start and stop");
-  Py_ssize_t start = PyLong_AsSsize_t(args[1]);
-  if (PyErr_Occurred())
-    return NULL;
-  Py_ssize_t stop = PyLong_AsSsize_t(args[2]);
-  if (PyErr_Occurred())
+  Py_ssize_t start, stop;
+  if (!json_range(args, argc, &start, &stop))
     return NULL;
   PyObject *text = args[0];
-  if (start < 0 || stop < start || stop > PyUnicode_GET_LENGTH(text))
-    return PyErr_Format(PyExc_ValueError, "invalid text range");
-  if (stop - start > PY_SSIZE_T_MAX / 6)
-    return PyErr_Format(PyExc_OverflowError, "text range too large");
-
   Py_ssize_t size = stop - start;
   if (PyUnicode_IS_ASCII(text)) {
     const Py_UCS1 *data = PyUnicode_1BYTE_DATA(text);
@@ -360,7 +376,79 @@ static PyObject *json_string_size(PyObject *self, PyObject *const *args,
   return PyLong_FromSsize_t(size);
 }
 
+/* Escape an exact ASCII range without allocating a substring or quotes. */
+static PyObject *escape_ascii(PyObject *self, PyObject *const *args,
+                              Py_ssize_t argc) {
+  Py_ssize_t start, stop;
+  if (!json_range(args, argc, &start, &stop))
+    return NULL;
+  PyObject *text = args[0];
+  if (!PyUnicode_IS_ASCII(text))
+    Py_RETURN_NONE;
+  const unsigned char *src = PyUnicode_1BYTE_DATA(text) + start;
+  Py_ssize_t n = stop - start;
+  Py_ssize_t capacity = n + n / 8 + 6;
+  PyObject *result = PyBytes_FromStringAndSize(NULL, capacity);
+  if (!result)
+    return NULL;
+  char *out = PyBytes_AS_STRING(result);
+  Py_ssize_t i = 0, used = 0;
+  static const char short_escape[128] = {
+      ['"'] = '"', ['\\'] = '\\', ['\b'] = 'b', ['\f'] = 'f',
+      ['\n'] = 'n', ['\r'] = 'r', ['\t'] = 't'};
+  static const char hex[] = "0123456789abcdef";
+  while (i < n) {
+    /* A vector step writes at most 15 literal bytes and one six-byte
+       escape. Grow at most once, to the remaining worst-case bound. */
+    if (capacity - used < 21 && capacity - used < 6 * (n - i)) {
+      capacity = used + 6 * (n - i);
+      if (_PyBytes_Resize(&result, capacity) < 0)
+        return NULL;
+      out = PyBytes_AS_STRING(result);
+    }
+#if defined(__SSE2__)
+    if (n - i >= 16) {
+      __m128i v = _mm_loadu_si128((const __m128i *)(src + i));
+      __m128i special = _mm_or_si128(
+          _mm_cmplt_epi8(v, _mm_set1_epi8(32)),
+          _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')),
+                       _mm_cmpeq_epi8(v, _mm_set1_epi8('\\'))));
+      unsigned mask = _mm_movemask_epi8(special);
+      _mm_storeu_si128((__m128i *)(out + used), v);
+      if (!mask) {
+        used += 16;
+        i += 16;
+        continue;
+      }
+      int skip = __builtin_ctz(mask);
+      i += skip;
+      used += skip;
+    }
+#endif
+    unsigned char c = src[i++];
+    if (!escape_extra[c]) {
+      out[used++] = c;
+    } else {
+      out[used++] = '\\';
+      if (short_escape[c]) {
+        out[used++] = short_escape[c];
+      } else {
+        memcpy(out + used, "u00", 3);
+        used += 3;
+        out[used++] = hex[c >> 4];
+        out[used++] = hex[c & 15];
+      }
+    }
+  }
+  if (_PyBytes_Resize(&result, used) < 0)
+    return NULL;
+  return result;
+}
+
 static PyMethodDef methods[] = {
+    {"escape_ascii", (PyCFunction)escape_ascii, METH_FASTCALL,
+     "escape_ascii(text, start, stop, /)\n--\n\nEscape an ASCII range as "
+     "JSON bytes without quotes, or return None for non-ASCII."},
     {"json_string_size", (PyCFunction)json_string_size, METH_FASTCALL,
      "json_string_size(text, start, stop, /)\n--\n\nCount escaped UTF-8 bytes "
      "excluding quotes, or return None for surrogates."},
