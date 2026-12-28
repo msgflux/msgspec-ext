@@ -1,6 +1,8 @@
 #include <Python.h>
 #include <math.h>
 #define LIMIT 64
+#define WALK_BUDGET 65536
+#define MATCH_LIMIT 64
 #ifdef Py_GIL_DISABLED
 #error "json_guard requires a GIL-enabled CPython"
 #endif
@@ -49,9 +51,65 @@ static PyObject *eligible(PyObject *self, PyObject *const *args, Py_ssize_t n) {
   if (PyErr_Occurred())
     return NULL;
   PyObject *path[LIMIT];
-  int budget = 65536;
+  int budget = WALK_BUDGET;
   return PyBool_FromLong(walk(args[0], path, &budget, 0, low, high));
 }
+
+static PyObject *eligible_text_indices(PyObject *self, PyObject *const *args,
+                                       Py_ssize_t argc) {
+  if (argc != 4 || !PyUnicode_CheckExact(args[1]) ||
+      !PyUnicode_CheckExact(args[2]) || !PyLong_CheckExact(args[3]))
+    return PyErr_Format(PyExc_TypeError,
+                        "expected value, collection, field and minimum");
+  Py_ssize_t minimum = PyLong_AsSsize_t(args[3]);
+  if (PyErr_Occurred())
+    return NULL;
+  if (minimum < 0)
+    return PyErr_Format(PyExc_ValueError, "minimum must be nonnegative");
+  if (!PyDict_CheckExact(args[0]))
+    Py_RETURN_NONE;
+  PyObject *path[LIMIT];
+  int budget = WALK_BUDGET;
+  if (!walk(args[0], path, &budget, 0, 1, 0))
+    Py_RETURN_NONE;
+
+  /* All keys are now known to be exact strings. No Python callbacks or
+     allocations while holding borrowed pointers into the validated tree. */
+  PyObject *records = PyDict_GetItemWithError(args[0], args[1]);
+  if (!records && PyErr_Occurred())
+    return NULL;
+  Py_ssize_t size = records && PyList_CheckExact(records)
+                        ? PyList_GET_SIZE(records)
+                        : 0;
+  Py_ssize_t positions[MATCH_LIMIT], count = 0;
+  for (Py_ssize_t i = 0; i < size; i++) {
+    PyObject *record = PyList_GET_ITEM(records, i);
+    if (!PyDict_CheckExact(record))
+      continue;
+    PyObject *value = PyDict_GetItemWithError(record, args[2]);
+    if (!value && PyErr_Occurred())
+      return NULL;
+    if (value && PyUnicode_CheckExact(value) &&
+        PyUnicode_GET_LENGTH(value) >= minimum) {
+      if (count == MATCH_LIMIT)
+        Py_RETURN_NONE;
+      positions[count++] = i;
+    }
+  }
+  PyObject *result = PyTuple_New(count);
+  if (result == NULL)
+    return NULL;
+  for (Py_ssize_t i = 0; i < count; i++) {
+    PyObject *position = PyLong_FromSsize_t(positions[i]);
+    if (position == NULL) {
+      Py_DECREF(result);
+      return NULL;
+    }
+    PyTuple_SET_ITEM(result, i, position);
+  }
+  return result;
+}
+
 /* Trusted compact encoder output only. Locate a top-level string member from
    the right. Do not match object keys within arrays or nested objects. */
 static Py_ssize_t opening(const char *s, Py_ssize_t i) {
@@ -243,6 +301,9 @@ static PyMethodDef methods[] = {
     {"omit_string", (PyCFunction)omit_string, METH_FASTCALL,
      "omit_string(buffer, encoded_key, /)\n--\n\nRemove a top-level string "
      "field from trusted compact JSON in place."},
+    {"eligible_text_indices", (PyCFunction)eligible_text_indices, METH_FASTCALL,
+     "eligible_text_indices(value, collection, field, minimum, /)\n--\n\n"
+     "Validate a plain dictionary and return matching record indices or None."},
     {"eligible", (PyCFunction)eligible, METH_FASTCALL,
      "eligible(value, low, high, /)\n--\n\nCheck native JSON types and exclude "
      "non-ASCII values in the given length range."},

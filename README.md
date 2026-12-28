@@ -69,6 +69,31 @@ more than 64 nested containers and walks over 65536 values including
 repeated references. False means the caller should use its normal path.
 True does not guarantee encodability, for example with lone surrogates.
 
+### Finding large text fields during validation
+
+`eligible_text_indices` validates a plain dictionary with the same limits as
+`eligible(value, 1, 0)`. It returns positions in a named top-level list where
+a direct dictionary field is a string of at least the requested number of
+Python characters. It returns an empty tuple if no positions qualify, including
+when the list is absent. Invalid trees and more than 64 matches return
+`None`, so callers can fall back without using a partial result.
+
+```python
+try:
+    from msgspec_ext.json_guard import eligible_text_indices
+except ImportError:
+    eligible_text_indices = None
+
+payload = {"items": [{"body": "hi"}, {"body": "hello"}]}
+positions = None
+if eligible_text_indices is not None:
+    positions = eligible_text_indices(payload, "items", "body", 5)
+```
+
+Here a supported native build returns `(1,)`. Keep the input unchanged
+until the positions have been consumed. If the result is `None`, use the
+normal validation and field selection path.
+
 ### Removing a string field after encoding
 
 The optional native module can also remove a top-level string field from
