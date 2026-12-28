@@ -518,3 +518,57 @@ def test_escape_ascii_declines_unicode_and_checks_bounds():
             guard.escape_ascii("abc", start, stop)
     with pytest.raises(TypeError):
         guard.escape_ascii(b"hello", 0, 1)
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 4, 5, 6, 15, 16, 20, 21, 22, 31, 64, 65536])
+def test_json_ascii_blocks_exact_boundaries(width):
+    parts = (
+        b"[",
+        "".join(map(chr, range(128))) * 3,
+        b",",
+        "a" * 67 + '\x00"\\\n',
+        b",",
+        "",
+        b"]",
+        b"",
+    )
+    expected = b"".join(
+        x if isinstance(x, bytes) else msgspec.json.encode(x) for x in parts
+    )
+    blocks = guard.json_ascii_blocks(parts, width)
+    assert iter(blocks) is blocks
+    assert list(blocks) == [
+        expected[i : i + width] for i in range(0, len(expected), width)
+    ]
+    assert list(blocks) == []
+
+
+def test_json_ascii_blocks_owns_parts_and_never_mutates_yielded_bytes():
+    import sys
+
+    parts = (b"raw", "a" * 65533 + "\x00" + "b" * 65536)
+    refs = sys.getrefcount(parts)
+    blocks = guard.json_ascii_blocks(parts, 65536)
+    assert sys.getrefcount(parts) == refs + 1
+    first = next(blocks)
+    assert b"".join(blocks).endswith(b'b"')
+    del blocks
+    assert sys.getrefcount(parts) == refs
+    assert first == b'raw"' + b"a" * 65532
+    assert b"".join(guard.json_ascii_blocks((b"\xff\x00",), 1)) == b"\xff\x00"
+
+
+def test_json_ascii_blocks_edge_cases():
+    assert list(guard.json_ascii_blocks((), 1)) == []
+    assert list(guard.json_ascii_blocks((b"", b""), 2)) == []
+    with pytest.raises(ValueError):
+        guard.json_ascii_blocks((), 0)
+    with pytest.raises(TypeError):
+        guard.json_ascii_blocks((b"", bytearray()), 4)
+    with pytest.raises(TypeError):
+        guard.json_ascii_blocks([], 2)
+    with pytest.raises(TypeError):
+        type(guard.json_ascii_blocks((), 1))()
+    for text in ("á", "\ud800"):
+        with pytest.raises(TypeError):
+            guard.json_ascii_blocks((text,), 1)

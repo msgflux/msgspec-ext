@@ -376,36 +376,32 @@ static PyObject *json_string_size(PyObject *self, PyObject *const *args,
   return PyLong_FromSsize_t(size);
 }
 
-/* Escape an exact ASCII range without allocating a substring or quotes. */
-static PyObject *escape_ascii(PyObject *self, PyObject *const *args,
-                              Py_ssize_t argc) {
-  Py_ssize_t start, stop;
-  if (!json_range(args, argc, &start, &stop))
-    return NULL;
-  PyObject *text = args[0];
-  if (!PyUnicode_IS_ASCII(text))
-    Py_RETURN_NONE;
-  const unsigned char *src = PyUnicode_1BYTE_DATA(text) + start;
-  Py_ssize_t n = stop - start;
-  Py_ssize_t capacity = n + n / 8 + 6;
-  PyObject *result = PyBytes_FromStringAndSize(NULL, capacity);
-  if (!result)
-    return NULL;
-  char *out = PyBytes_AS_STRING(result);
-  Py_ssize_t i = 0, used = 0;
+static inline int write_ascii(char *out, unsigned char c) {
   static const char short_escape[128] = {
       ['"'] = '"', ['\\'] = '\\', ['\b'] = 'b', ['\f'] = 'f',
       ['\n'] = 'n', ['\r'] = 'r', ['\t'] = 't'};
   static const char hex[] = "0123456789abcdef";
-  while (i < n) {
-    /* A vector step writes at most 15 literal bytes and one six-byte
-       escape. Grow at most once, to the remaining worst-case bound. */
-    if (capacity - used < 21 && capacity - used < 6 * (n - i)) {
-      capacity = used + 6 * (n - i);
-      if (_PyBytes_Resize(&result, capacity) < 0)
-        return NULL;
-      out = PyBytes_AS_STRING(result);
-    }
+  if (!escape_extra[c]) {
+    out[0] = c;
+    return 1;
+  }
+  out[0] = '\\';
+  if (short_escape[c]) {
+    out[1] = short_escape[c];
+    return 2;
+  }
+  memcpy(out + 1, "u00", 3);
+  out[4] = hex[c >> 4];
+  out[5] = hex[c & 15];
+  return 6;
+}
+
+/* Each step emits at most 15 literals followed by a six-byte escape. */
+#define ASCII_STEP_ROOM (15 + 6)
+static inline Py_ssize_t ascii_run(const unsigned char *src, Py_ssize_t n,
+                                   Py_ssize_t *offset, char *out, Py_ssize_t room) {
+  Py_ssize_t i = *offset, used = 0;
+  while (i < n && room - used >= ASCII_STEP_ROOM) {
 #if defined(__SSE2__)
     if (n - i >= 16) {
       __m128i v = _mm_loadu_si128((const __m128i *)(src + i));
@@ -425,27 +421,174 @@ static PyObject *escape_ascii(PyObject *self, PyObject *const *args,
       used += skip;
     }
 #endif
-    unsigned char c = src[i++];
-    if (!escape_extra[c]) {
-      out[used++] = c;
-    } else {
-      out[used++] = '\\';
-      if (short_escape[c]) {
-        out[used++] = short_escape[c];
-      } else {
-        memcpy(out + used, "u00", 3);
-        used += 3;
-        out[used++] = hex[c >> 4];
-        out[used++] = hex[c & 15];
-      }
-    }
+    used += write_ascii(out + used, src[i++]);
   }
+  *offset = i;
+  return used;
+}
+
+/* Escape an exact ASCII range without allocating a substring or quotes. */
+static PyObject *escape_ascii(PyObject *self, PyObject *const *args,
+                              Py_ssize_t argc) {
+  Py_ssize_t start, stop;
+  if (!json_range(args, argc, &start, &stop))
+    return NULL;
+  PyObject *text = args[0];
+  if (!PyUnicode_IS_ASCII(text))
+    Py_RETURN_NONE;
+  const unsigned char *src = PyUnicode_1BYTE_DATA(text) + start;
+  Py_ssize_t n = stop - start;
+  Py_ssize_t capacity = n + n / 8 + 6;
+  PyObject *result = PyBytes_FromStringAndSize(NULL, capacity);
+  if (!result)
+    return NULL;
+  char *out = PyBytes_AS_STRING(result);
+  Py_ssize_t i = 0;
+  Py_ssize_t used = ascii_run(src, n, &i, out, capacity);
+  if (capacity - used < 6 * (n - i)) {
+    capacity = used + 6 * (n - i);
+    if (_PyBytes_Resize(&result, capacity) < 0)
+      return NULL;
+    out = PyBytes_AS_STRING(result);
+    used += ascii_run(src, n, &i, out + used, capacity - used);
+  }
+  while (i < n)
+    used += write_ascii(out + used, src[i++]);
   if (_PyBytes_Resize(&result, used) < 0)
     return NULL;
   return result;
 }
 
+/* Only exact bytes and ASCII str are admitted, so the immutable tuple cannot
+   reference this iterator. A partial escape needs at most five more bytes. */
+typedef struct {
+  PyObject_HEAD
+  PyObject *parts;
+  Py_ssize_t limit, index, offset;
+  char pending[6];
+  int left;
+} JsonBlocks;
+
+static void blocks_dealloc(PyObject *self) {
+  Py_DECREF(((JsonBlocks *)self)->parts);
+  PyObject_Del(self);
+}
+
+static PyObject *blocks_next(PyObject *self) {
+  JsonBlocks *it = (JsonBlocks *)self;
+  Py_ssize_t count = PyTuple_GET_SIZE(it->parts);
+  if (it->index == count || !it->limit)
+    return NULL;
+  PyObject *block = PyBytes_FromStringAndSize(NULL, it->limit);
+  if (!block)
+    return NULL;
+  char *out = PyBytes_AS_STRING(block);
+  Py_ssize_t used = 0;
+  while (used < it->limit && it->index < count) {
+    Py_ssize_t room = it->limit - used;
+    if (it->left) {
+      int n = Py_MIN(room, it->left);
+      memcpy(out + used, it->pending, n);
+      used += n;
+      it->left -= n;
+      memmove(it->pending, it->pending + n, it->left);
+      continue;
+    }
+    PyObject *part = PyTuple_GET_ITEM(it->parts, it->index);
+    if (PyBytes_CheckExact(part)) {
+      Py_ssize_t length = PyBytes_GET_SIZE(part);
+      Py_ssize_t n = Py_MIN(room, length - it->offset);
+      memcpy(out + used, PyBytes_AS_STRING(part) + it->offset, n);
+      it->offset += n;
+      used += n;
+      if (it->offset == length) {
+        it->index++;
+        it->offset = 0;
+      }
+      continue;
+    }
+    /* Offset zero denotes the opening quote, then store index + 1. */
+    if (it->offset == 0) {
+      out[used++] = '"';
+      it->offset = 1;
+      continue;
+    }
+    Py_ssize_t i = it->offset - 1, length = PyUnicode_GET_LENGTH(part);
+    if (i == length) {
+      out[used++] = '"';
+      it->index++;
+      it->offset = 0;
+      continue;
+    }
+    const Py_UCS1 *data = PyUnicode_1BYTE_DATA(part);
+    if (room >= ASCII_STEP_ROOM) {
+      used += ascii_run(data, length, &i, out + used, room);
+      it->offset = i + 1;
+      continue;
+    }
+    unsigned char c = data[i];
+    it->offset++;
+    if (room >= 6) {
+      used += write_ascii(out + used, c);
+    } else {
+      it->left = write_ascii(it->pending, c);
+    }
+  }
+  if (!used) {
+    Py_DECREF(block);
+    return NULL;
+  }
+  if (used < it->limit && _PyBytes_Resize(&block, used) < 0)
+    return NULL;
+  return block;
+}
+
+static PyTypeObject JsonBlocksType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "msgspec_ext.json_guard._JsonBlocks",
+    .tp_basicsize = sizeof(JsonBlocks),
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION,
+    .tp_dealloc = blocks_dealloc,
+    .tp_iter = PyObject_SelfIter,
+    .tp_iternext = blocks_next,
+};
+
+static PyObject *json_ascii_blocks(PyObject *self, PyObject *const *args,
+                                   Py_ssize_t argc) {
+  if (argc != 2 || !PyTuple_CheckExact(args[0]) || !PyLong_CheckExact(args[1]))
+    return PyErr_Format(PyExc_TypeError, "expected tuple and block size");
+  Py_ssize_t limit = PyLong_AsSsize_t(args[1]);
+  if (PyErr_Occurred())
+    return NULL;
+  if (limit <= 0)
+    return PyErr_Format(PyExc_ValueError, "expected positive block size");
+  /* For small payloads cap the allocation at the maximum possible
+     output, saturating before multiplying to avoid integer overflow. */
+  Py_ssize_t bound = 0;
+  for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(args[0]); i++) {
+    PyObject *part = PyTuple_GET_ITEM(args[0], i);
+    if (PyBytes_CheckExact(part)) {
+      bound += Py_MIN(limit - bound, PyBytes_GET_SIZE(part));
+    } else if (PyUnicode_CheckExact(part) && PyUnicode_IS_ASCII(part)) {
+      Py_ssize_t n = PyUnicode_GET_LENGTH(part);
+      bound += n >= (limit - bound) / 6 ? limit - bound : n * 6 + 2;
+    } else {
+      return PyErr_Format(PyExc_TypeError, "expected exact bytes or ASCII str");
+    }
+  }
+  JsonBlocks *it = PyObject_New(JsonBlocks, &JsonBlocksType);
+  if (!it)
+    return NULL;
+  it->parts = Py_NewRef(args[0]);
+  it->limit = bound;
+  it->index = it->offset = it->left = 0;
+  return (PyObject *)it;
+}
+
 static PyMethodDef methods[] = {
+    {"json_ascii_blocks", (PyCFunction)json_ascii_blocks, METH_FASTCALL,
+     "json_ascii_blocks(parts, block_size, /)\n--\n\nStream raw bytes and quoted "
+     "ASCII strings into fixed-size bytes blocks."},
     {"escape_ascii", (PyCFunction)escape_ascii, METH_FASTCALL,
      "escape_ascii(text, start, stop, /)\n--\n\nEscape an ASCII range as "
      "JSON bytes without quotes, or return None for non-ASCII."},
@@ -486,7 +629,7 @@ static PyMethodDef methods[] = {
 static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "json_guard", NULL,
                                     -1, methods};
 PyMODINIT_FUNC PyInit_json_guard(void) {
-  if (PyType_Ready(&AsciiBufferType) < 0)
+  if (PyType_Ready(&AsciiBufferType) < 0 || PyType_Ready(&JsonBlocksType) < 0)
     return NULL;
   return PyModule_Create(&module);
 }
