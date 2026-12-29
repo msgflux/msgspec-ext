@@ -471,6 +471,34 @@ mapping strings to triples of string tuples. Invalid arguments raise
 `TypeError`. Records must be exact dictionaries with exact string keys.
 Do not mutate the input during projection.
 
+### Projecting plain tool conversations to ChatML
+
+Use the optional native helper only for a ChatML request that omits reasoning,
+phase labels and message IDs. It skips turn, reasoning and model configuration
+records. Applications that replay reasoning should use their normal converter.
+
+```python
+from msgspec_ext.json_guard import project_chatml
+
+records = [
+    {"type": "message", "role": "assistant", "content": "Reading", "visibility": "commentary"},
+    {"type": "function_call", "call_id": "a", "name": "read", "arguments": "{}"},
+    {"type": "function_call_output", "call_id": "a", "output": "done"},
+]
+messages = project_chatml(records)
+assert messages[0]["tool_calls"][0]["id"] == "a"
+assert messages[1]["role"] == "tool"
+```
+
+This folds assistant commentary into the following tool call and emits a
+tool response. Consecutive calls share an assistant message. Each output
+container is fresh. Only the projected string fields are shared.
+Pass an exact list of plain dictionaries with exact string keys. Do not
+mutate records during projection. The helper projects selected fields only.
+It returns `None` for unsupported records, including provider state on
+messages or calls, non-text content and empty argument strings. Fall back
+to the original converter for the whole list in that case.
+
 ### Checking a unique string field
 
 Use the optional guard to recognize records with distinct nonempty string

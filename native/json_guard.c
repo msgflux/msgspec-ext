@@ -867,6 +867,8 @@ static int plain_keys(PyObject *map) {
   return 1;
 }
 
+#include "chatml.h"
+
 static int projection_rules(PyObject *rules) {
   Py_ssize_t pos = 0;
   PyObject *key, *spec;
@@ -1094,6 +1096,8 @@ static PyObject *json_text_parts(PyObject *self, PyObject *const *args,
 }
 
 static PyMethodDef methods[] = {
+    {"project_chatml", project_chatml, METH_O,
+     "project_chatml(records, /)\n--\n\nProject plain ChatML without reasoning, or return None."},
     {"project_map_prefix", (PyCFunction)project_map_prefix, METH_FASTCALL,
      "project_map_prefix(records, tag, rules, /)\n--\n\nProject a prefix of tagged string maps and return (consumed, rows)."},
     {"json_text_parts", (PyCFunction)json_text_parts, METH_FASTCALL,
