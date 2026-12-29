@@ -499,6 +499,51 @@ It returns `None` for unsupported records, including provider state on
 messages or calls, non-text content and empty argument strings. Fall back
 to the original converter for the whole list in that case.
 
+### Reusing JSON sizes across tool calls
+
+On native builds with `json_size_cache`, pass the same cache to projection
+and sizing for one private conversation. A cache hit reuses the escaped
+length of an identical, immutable string slice. Cursor boundaries and
+serialized bytes are unchanged.
+
+```python
+from msgspec_ext.json_guard import (
+    json_size_cache, json_size_step, json_text_parts, project_chatml,
+)
+
+cache = json_size_cache()
+records = [{"type": "message", "role": "user", "content": "hello" * 400}]
+
+def measure(records):
+    messages = project_chatml(records, cache)
+    if messages is None:
+        return None
+    parts = json_text_parts(messages, 512, 64)
+    if parts is None:
+        return None
+    index = offset = total = 0
+    while index < len(parts):
+        step = json_size_step(parts, index, offset, 256 * 1024, cache)
+        if step is None:
+            return None
+        index, offset, size = step
+        total += size
+    return total
+
+first = measure(records)
+records.append({"type": "message", "role": "assistant", "content": "hello"})
+second = measure(records)
+```
+
+The second measurement can reuse the first message's size. Projection
+admits exact message content, arguments and tool output of at least 512
+characters. Sizing alone never retains new strings. A table has 1,024
+slots (about 16 KiB on 64-bit CPython) and **holds strong references** to
+admitted strings, including those seen before a projection declines.
+These strings may occupy much more memory than the table itself. Drop the
+cache when replacing, editing or retiring the history. No global cache is
+created. Omit the optional cache argument to use the original behavior.
+
 ### Checking a unique string field
 
 Use the optional guard to recognize records with distinct nonempty string

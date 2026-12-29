@@ -1,6 +1,16 @@
 /* Project plain response records for ChatML consumers that omit reasoning,
    item IDs and phase labels. Unsupported records require a full replay. */
-static PyObject *project_chatml(PyObject *self, PyObject *items) {
+static PyObject *project_chatml(PyObject *self, PyObject *const *args,
+                                 Py_ssize_t argc) {
+  if (argc != 1 && argc != 2)
+    return PyErr_Format(PyExc_TypeError, "expected records and optional cache");
+  SizeCache *cache = NULL;
+  if (argc == 2 && args[1] != Py_None) {
+    if (!Py_IS_TYPE(args[1], &SizeCacheType))
+      return PyErr_Format(PyExc_TypeError, "expected a JSON size cache");
+    cache = (SizeCache *)args[1];
+  }
+  PyObject *items = args[0];
   if (!PyList_CheckExact(items))
     return PyErr_Format(PyExc_TypeError, "expected a list of records");
 
@@ -58,6 +68,7 @@ static PyObject *project_chatml(PyObject *self, PyObject *items) {
       if (!IS_TEXT(role) || !IS_TEXT(content) || FIELD(PHASE) ||
           (visibility && (!IS_TEXT(visibility) || !MATCH(visibility, "commentary"))))
         goto decline;
+      remember_text(cache, content);
       SET(msg, ROLE, role);
       SET(msg, CONTENT, content);
       commentary = visibility && MATCH(role, "assistant");
@@ -66,6 +77,7 @@ static PyObject *project_chatml(PyObject *self, PyObject *items) {
       if (!IS_TEXT(id) || !PyUnicode_GET_LENGTH(id) || !IS_TEXT(name) ||
           !IS_TEXT(args) || !PyUnicode_GET_LENGTH(args))
         goto decline;
+      remember_text(cache, args);
       SET(fn, NAME, name);
       SET(fn, ARGUMENTS, args);
       SET(call, ID, id);
@@ -110,6 +122,7 @@ static PyObject *project_chatml(PyObject *self, PyObject *items) {
       PyObject *id = FIELD(CALL_ID), *output = FIELD(OUTPUT);
       if (!IS_TEXT(id) || !IS_TEXT(output))
         goto decline;
+      remember_text(cache, output);
       SET(msg, ROLE, keys[TOOL]);
       SET(msg, TOOL_CALL_ID, id);
       SET(msg, CONTENT, output);

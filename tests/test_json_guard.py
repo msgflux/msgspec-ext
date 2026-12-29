@@ -894,3 +894,75 @@ def test_chatml_declines_unsupported_rows_without_hooks():
     assert guard.project_chatml([]) == []
     with pytest.raises(TypeError):
         guard.project_chatml(())
+
+
+def test_size_cache_cursor_identity_and_interleaved_readers():
+    cache = guard.json_size_cache()
+    text = 'a"\n🌍' * 15000
+    row = {"type": "message", "role": "assistant", "content": text}
+    guard.project_chatml([row], cache)
+    parts = (b"[", text, b",", text, b"]")
+
+    def walk(budget):
+        i = j = 0
+        while i < len(parts):
+            step = guard.json_size_step(parts, i, j, budget, cache)
+            assert step == guard.json_size_step(parts, i, j, budget)
+            i, j, count = step
+            yield count
+
+    a = walk(4096)
+    b = walk(30000)
+    total = sum(map(len, guard.json_utf8_blocks(parts, 65536)))
+    first = next(a)
+    assert sum(b) == total
+    assert first + sum(a) == total
+    for budget in [1, 65536, total, total + 1]:
+        assert sum(walk(budget)) == total
+    many = (b"",) * 4095 + (text,)
+    assert guard.json_size_step(many, 0, 0, total, cache) == guard.json_size_step(
+        many, 0, 0, total
+    )
+    bad = text + "\ud800"
+    guard.project_chatml([dict(row, content=bad)], cache)
+    assert guard.json_size_step((bad,), 0, 0, total, cache) is None
+    assert guard.json_size_step((bad,), 0, 0, total, cache) is None
+
+
+def test_size_cache_lifetime_and_collisions():
+    import sys
+
+    text = "message" * 1000
+    records = [{"type": "message", "role": "user", "content": text}]
+    before = sys.getrefcount(text)
+    cache = guard.json_size_cache()
+    guard.project_chatml(records, cache)
+    assert sys.getrefcount(text) == before + 1
+    external = text + "external"
+    count = sys.getrefcount(external)
+    guard.json_size_step((external,), 0, 0, 65536, cache)
+    assert sys.getrefcount(external) == count
+    del cache
+    assert sys.getrefcount(text) == before
+
+    cache = guard.json_size_cache()
+    strings = tuple(str(i) + '"' * (512 + i) for i in range(1200))
+    for value in strings:
+        guard.project_chatml([dict(records[0], content=value)], cache)
+        guard.json_size_step((value,), 0, 0, 65536, cache)
+    assert guard.json_size_step(strings, 0, 0, 1 << 24, cache) == guard.json_size_step(
+        strings, 0, 0, 1 << 24
+    )
+    with pytest.raises(TypeError):
+        guard.project_chatml([], object())
+    with pytest.raises(TypeError):
+        guard.json_size_step((), 0, 0, 1, object())
+
+
+def test_size_cache_partial_offsets_and_maximum_expansion():
+    cache = guard.json_size_cache()
+    text = "\0" * 32768 + "end"
+    guard.project_chatml([{"type": "message", "role": "user", "content": text}], cache)
+    for offset in (1, 0, 10921, 10922, 10923, 0, 21844, 0):
+        args = ((text,), 0, offset, 1)
+        assert guard.json_size_step(*args, cache) == guard.json_size_step(*args)
