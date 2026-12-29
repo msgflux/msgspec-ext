@@ -1037,3 +1037,28 @@ def test_ascii_mask_dense_escapes_and_buffer_edges(width):
                 assert list(guard.json_utf8_blocks((b" " * pad, text), width)) == [
                     data[i : i + width] for i in range(0, len(data), width)
                 ]
+
+
+@pytest.mark.parametrize("marker", ["ÿ", "中", "\u8000", "\uffff", "🌍", "\U0010ffff"])
+def test_wide_block_lanes_and_scalar_tail(marker):
+    import json
+
+    for lane in range(16):
+        text = ("a" * lane + marker + '"\\\n\x00' + "b" * (15 - lane)) * 5
+        expected = json.dumps(text, ensure_ascii=False).encode()
+        for width in (20, 21, 22, 31, 32, 63, 128, 65536):
+            assert list(guard.json_utf8_blocks((text,), width)) == [
+                expected[i : i + width] for i in range(0, len(expected), width)
+            ]
+
+
+@pytest.mark.parametrize("marker", ["中", "🌍"])
+def test_wide_vector_reports_original_surrogate_index(marker):
+    for lane in range(16):
+        text = marker + "a" * lane + "\ud800" + "b" * 32
+        blocks = guard.json_utf8_blocks((b"p" * 64, text), 64)
+        assert next(blocks) == b"p" * 64
+        with pytest.raises(UnicodeEncodeError) as exc:
+            next(blocks)
+        assert exc.value.start == lane + 1
+        assert list(blocks) == []
