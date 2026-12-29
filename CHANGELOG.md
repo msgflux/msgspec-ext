@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-28
+
+### Added
+- Added `json_guard.json_size_step` for resumable byte counts across JSON upload fragments.
+
+### Changed
+- Accelerated inline Unicode literals in `json_text_parts` on SSE2 builds.
+
 ## [0.15.1] - 2026-12-28
 
 ### Changed
@@ -270,7 +278,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bulk validation in C via msgspec (zero Python loops)
 - Cached encoders/decoders for repeated use
 
-[Unreleased]: https://github.com/msgflux/msgspec-ext/compare/v0.15.1...HEAD
+[Unreleased]: https://github.com/msgflux/msgspec-ext/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/msgflux/msgspec-ext/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/msgflux/msgspec-ext/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/msgflux/msgspec-ext/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/msgflux/msgspec-ext/compare/v0.13.0...v0.14.0
