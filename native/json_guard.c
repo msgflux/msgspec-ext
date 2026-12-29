@@ -832,9 +832,140 @@ done:
   return result;
 }
 
+/* The walk creates only bytes and appends to a private list. No Python
+   conversions or callbacks while references into mutable inputs are borrowed. */
+typedef struct {
+  PyObject *parts, *block;
+  char *buf;
+  Py_ssize_t used, capacity, minimum;
+  int budget;
+} TextParts;
+
+#define TEXT_BUFFER 65536
+static int text_flush(TextParts *s) {
+  if (!s->used)
+    return 1;
+  if (_PyBytes_Resize(&s->block, s->used) < 0)
+    return 0;
+  int rc = PyList_Append(s->parts, s->block);
+  Py_CLEAR(s->block);
+  s->capacity = s->used = 0;
+  return rc == 0;
+}
+
+/* Grow a private bytes object and publish it only after trimming the tail. */
+static int text_room(TextParts *s, Py_ssize_t n) {
+  if (s->used + n <= s->capacity)
+    return 1;
+  if (s->used + n > TEXT_BUFFER && !text_flush(s))
+    return 0;
+  Py_ssize_t want = Py_MAX(256, Py_MAX(s->capacity * 2, s->used + n));
+  s->capacity = Py_MIN(want, TEXT_BUFFER);
+  if (s->block) {
+    if (_PyBytes_Resize(&s->block, s->capacity) < 0)
+      return 0;
+  } else {
+    s->block = PyBytes_FromStringAndSize(NULL, s->capacity);
+    if (!s->block)
+      return 0;
+  }
+  s->buf = PyBytes_AS_STRING(s->block);
+  return 1;
+}
+
+static int text_string(TextParts *s, PyObject *str) {
+  Py_ssize_t n = PyUnicode_GET_LENGTH(str);
+  if (n >= s->minimum)
+    return text_flush(s) && PyList_Append(s->parts, str) == 0;
+  /* minimum is bounded at entry so a complete escaped string fits. */
+  if (!text_room(s, n * 6 + 2))
+    return 0;
+  s->buf[s->used++] = '"';
+  int kind = PyUnicode_KIND(str);
+  void *data = PyUnicode_DATA(str);
+  Py_ssize_t i = 0;
+  if (PyUnicode_IS_ASCII(str))
+    s->used += ascii_run(data, n, &i, s->buf + s->used, s->capacity - s->used);
+  for (; i < n; i++) {
+    Py_UCS4 c = PyUnicode_READ(kind, data, i);
+    if (c >= 0xd800 && c <= 0xdfff)
+      return 0;
+    s->used += write_scalar(s->buf + s->used, c);
+  }
+  s->buf[s->used++] = '"';
+  return 1;
+}
+
+static int text_walk(TextParts *s, PyObject *v, int depth) {
+  if (depth < 0 || --s->budget < 0)
+    return 0;
+  if (PyUnicode_CheckExact(v))
+    return text_string(s, v);
+  if (!text_room(s, 5))
+    return 0;
+  if (v == Py_None || PyBool_Check(v)) {
+    const char *lit = v == Py_None ? "null" : v == Py_True ? "true" : "false";
+    int n = v == Py_False ? 5 : 4;
+    memcpy(s->buf + s->used, lit, n);
+    s->used += n;
+    return 1;
+  }
+  int map = PyDict_CheckExact(v);
+  if (!map && !PyList_CheckExact(v))
+    return 0;
+  s->buf[s->used++] = map ? '{' : '[';
+  Py_ssize_t pos = 0, n = map ? PyDict_GET_SIZE(v) : PyList_GET_SIZE(v);
+  for (Py_ssize_t i = 0; i < n; i++) {
+    if (!text_room(s, 1))
+      return 0;
+    if (i)
+      s->buf[s->used++] = ',';
+    PyObject *key, *child;
+    if (map) {
+      if (!PyDict_Next(v, &pos, &key, &child) || !PyUnicode_CheckExact(key) ||
+          !text_string(s, key) || !text_room(s, 1))
+        return 0;
+      s->buf[s->used++] = ':';
+    } else {
+      child = PyList_GET_ITEM(v, i);
+    }
+    if (!text_walk(s, child, depth - 1))
+      return 0;
+  }
+  if (!text_room(s, 1))
+    return 0;
+  s->buf[s->used++] = map ? '}' : ']';
+  return 1;
+}
+
+static PyObject *json_text_parts(PyObject *self, PyObject *const *args,
+                                 Py_ssize_t argc) {
+  if (argc != 3 || !PyLong_CheckExact(args[1]) || !PyLong_CheckExact(args[2]))
+    return PyErr_Format(PyExc_TypeError, "expected value, minimum and depth");
+  Py_ssize_t minimum = PyLong_AsSsize_t(args[1]);
+  Py_ssize_t depth = PyLong_AsSsize_t(args[2]);
+  if (PyErr_Occurred())
+    return NULL;
+  if (minimum < 1 || minimum > (TEXT_BUFFER - 2) / 6 || depth < 0 || depth > LIMIT)
+    return PyErr_Format(PyExc_ValueError, "invalid string threshold or depth");
+  PyObject *parts = PyList_New(0);
+  if (!parts)
+    return NULL;
+  TextParts s = {.parts = parts, .minimum = minimum, .budget = WALK_BUDGET};
+  int ok = text_walk(&s, args[0], (int)depth) && text_flush(&s);
+  Py_XDECREF(s.block);
+  PyObject *result = ok ? PyList_AsTuple(parts) : NULL;
+  Py_DECREF(parts);
+  if (!ok && !PyErr_Occurred())
+    Py_RETURN_NONE;
+  return result;
+}
+
 static PyMethodDef methods[] = {
     {"project_map_prefix", (PyCFunction)project_map_prefix, METH_FASTCALL,
      "project_map_prefix(records, tag, rules, /)\n--\n\nProject a prefix of tagged string maps and return (consumed, rows)."},
+    {"json_text_parts", (PyCFunction)json_text_parts, METH_FASTCALL,
+     "json_text_parts(value, minimum, depth, /)\n--\n\nSnapshot a text tree into bytes and shared strings, or return None."},
     {"json_utf8_blocks", (PyCFunction)json_utf8_blocks, METH_FASTCALL,
      "json_utf8_blocks(parts, block_size, /)\n--\n\nStream bytes and JSON-quoted Unicode strings as UTF-8 blocks."},
     {"json_ascii_blocks", (PyCFunction)json_ascii_blocks, METH_FASTCALL,
