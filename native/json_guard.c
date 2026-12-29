@@ -498,23 +498,23 @@ static Py_ssize_t escaped_size(PyObject *text, Py_ssize_t start, Py_ssize_t stop
   /* One byte per character has already been counted. */
   int width = PyUnicode_KIND(text);
   const void *src = PyUnicode_DATA(text);
+  const __m128i zero = _mm_setzero_si128();
+  __m128i totals = zero;
   if (width == PyUnicode_1BYTE_KIND) {
-    const __m128i zero = _mm_setzero_si128();
-    __m128i totals = zero;
     for (; stop - start >= 16; start += 16) {
       __m128i v = narrow16(src, width, start);
-      /* Each special byte contributes one. Subtracting an all-ones
-         comparison mask adds one to a lane. Long escapes add four more. */
       totals = _mm_add_epi64(totals, _mm_sad_epu8(latin1_extra(v), zero));
     }
-    uint64_t lanes[2];
-    _mm_storeu_si128((__m128i *)lanes, totals);
-    size += lanes[0] + lanes[1];
   }
-  /* For wide strings skip literal runs. Switch to the scalar loop when
-     every lane needs inspection, as in a dense run of non-ASCII text. */
   for (; stop - start >= 16; start += 16) {
-    unsigned mask = _mm_movemask_epi8(special_bytes(narrow16(src, width, start)));
+    __m128i v = narrow16(src, width, start);
+    /* Narrowing wide characters can saturate to zero or set the high bit.
+       Only lanes in [1, 127] are unambiguous ASCII for wide strings. */
+    if (!_mm_movemask_epi8(_mm_cmplt_epi8(v, _mm_set1_epi8(1)))) {
+      totals = _mm_add_epi64(totals, _mm_sad_epu8(latin1_extra(v), zero));
+      continue;
+    }
+    unsigned mask = _mm_movemask_epi8(special_bytes(v));
     if (mask == 0xffff)
       break;
     while (mask) {
@@ -524,6 +524,9 @@ static Py_ssize_t escaped_size(PyObject *text, Py_ssize_t start, Py_ssize_t stop
       mask &= mask - 1;
     }
   }
+  uint64_t lanes[2];
+  _mm_storeu_si128((__m128i *)lanes, totals);
+  size += lanes[0] + lanes[1];
 #endif
   if (PyUnicode_IS_ASCII(text)) {
     const Py_UCS1 *data = PyUnicode_1BYTE_DATA(text);

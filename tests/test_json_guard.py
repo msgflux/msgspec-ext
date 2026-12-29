@@ -816,3 +816,14 @@ def test_json_size_step_bounds_and_validation():
         guard.json_size_step((1,), 0, 0, 1)
     with pytest.raises(TypeError):
         guard.json_size_step([], 0, 0, 1)
+
+
+@pytest.mark.parametrize("marker", ["\x00", "ÿ", "\u7fff", "\u8000", "\uffff", "🌍"])
+def test_wide_size_counts_ascii_escapes_and_saturated_lanes(marker):
+    import json
+
+    for lane in range(16):
+        text = ("\n\t" * 8 + "a" * lane + marker + '"' * (15 - lane)) * 3 + "中"
+        expected = len(json.dumps(text, ensure_ascii=False).encode())
+        assert guard.json_string_size(text, 0, len(text)) == expected - 2
+        assert guard.json_size_step((text,), 0, 0, 4096) == (1, 0, expected)
