@@ -418,15 +418,11 @@ static int json_range(PyObject *const *args, Py_ssize_t argc,
   return 1;
 }
 
-static inline int write_ascii(char *out, unsigned char c) {
+static inline int write_escape(char *out, unsigned char c) {
   static const char short_escape[128] = {
       ['"'] = '"', ['\\'] = '\\', ['\b'] = 'b', ['\f'] = 'f',
       ['\n'] = 'n', ['\r'] = 'r', ['\t'] = 't'};
   static const char hex[] = "0123456789abcdef";
-  if (!escape_extra[c]) {
-    out[0] = c;
-    return 1;
-  }
   out[0] = '\\';
   if (short_escape[c]) {
     out[1] = short_escape[c];
@@ -436,6 +432,14 @@ static inline int write_ascii(char *out, unsigned char c) {
   out[4] = hex[c >> 4];
   out[5] = hex[c & 15];
   return 6;
+}
+
+static inline int write_ascii(char *out, unsigned char c) {
+  if (!escape_extra[c]) {
+    out[0] = c;
+    return 1;
+  }
+  return write_escape(out, c);
 }
 
 #if defined(__SSE2__)
@@ -620,6 +624,29 @@ invalid:
 static inline Py_ssize_t ascii_run(const unsigned char *src, Py_ssize_t n,
                                    Py_ssize_t *offset, char *out, Py_ssize_t room) {
   Py_ssize_t i = *offset, used = 0;
+#if defined(__SSE2__)
+  /* Classify each group once. Speculative copies can read one vector past
+     the group and write one past its worst-case escaped representation.
+     Only the literal prefix of each copy advances the output cursor. */
+  while (n - i >= 32 && room - used >= 16 * 6 + 16) {
+    __m128i v = _mm_loadu_si128((const __m128i *)(src + i));
+    unsigned mask = _mm_movemask_epi8(special_bytes(v));
+    Py_ssize_t start = i, end = i + 16;
+    while (mask) {
+      Py_ssize_t pos = start + __builtin_ctz(mask);
+      _mm_storeu_si128((__m128i *)(out + used),
+                       _mm_loadu_si128((const __m128i *)(src + i)));
+      used += pos - i;
+      used += write_escape(out + used, src[pos]);
+      i = pos + 1;
+      mask &= mask - 1;
+    }
+    _mm_storeu_si128((__m128i *)(out + used),
+                     _mm_loadu_si128((const __m128i *)(src + i)));
+    used += end - i;
+    i = end;
+  }
+#endif
   while (i < n && room - used >= ASCII_STEP_ROOM) {
 #if defined(__SSE2__)
     if (n - i >= 16) {

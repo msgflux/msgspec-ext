@@ -827,3 +827,17 @@ def test_wide_size_counts_ascii_escapes_and_saturated_lanes(marker):
         expected = len(json.dumps(text, ensure_ascii=False).encode())
         assert guard.json_string_size(text, 0, len(text)) == expected - 2
         assert guard.json_size_step((text,), 0, 0, 4096) == (1, 0, expected)
+
+
+@pytest.mark.parametrize("width", [111, 112, 113, 127, 128, 129, 65536])
+def test_ascii_block_mask_handles_adjacent_escapes(width):
+    import json
+
+    for padding in range(16):
+        text = "x" * padding + ('"\\\n\t' + "\0" * 16 + "a" * 32) * 8
+        encoded = json.dumps(text).encode()
+        assert guard.escape_ascii(text, 0, len(text)) == encoded[1:-1]
+        for blocks in (guard.json_ascii_blocks, guard.json_utf8_blocks):
+            assert list(blocks((text,), width)) == [
+                encoded[i : i + width] for i in range(0, len(encoded), width)
+            ]
