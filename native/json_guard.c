@@ -459,6 +459,38 @@ static inline int write_ascii(char *out, unsigned char c) {
   return 6;
 }
 
+#if defined(__SSE2__)
+/* Saturation maps every non-ASCII code point to a byte outside [32,127].
+   The signed comparison below also catches all bytes with their high bit set. */
+static inline __m128i narrow16(const void *data, int kind, Py_ssize_t i) {
+  if (kind == PyUnicode_1BYTE_KIND)
+    return _mm_loadu_si128((const __m128i *)((const Py_UCS1 *)data + i));
+  if (kind == PyUnicode_2BYTE_KIND) {
+    const Py_UCS2 *p = (const Py_UCS2 *)data + i;
+    return _mm_packus_epi16(_mm_loadu_si128((const __m128i *)p),
+                            _mm_loadu_si128((const __m128i *)(p + 8)));
+  }
+  const Py_UCS4 *p = (const Py_UCS4 *)data + i;
+  return _mm_packus_epi16(
+      _mm_packs_epi32(_mm_loadu_si128((const __m128i *)p),
+                      _mm_loadu_si128((const __m128i *)(p + 4))),
+      _mm_packs_epi32(_mm_loadu_si128((const __m128i *)(p + 8)),
+                      _mm_loadu_si128((const __m128i *)(p + 12))));
+}
+
+/* Caller supplies at least sixteen writable bytes and advances only past
+   literals. Any speculative stores beyond them are overwritten or trimmed. */
+static inline int copy_literals(__m128i v, char *out) {
+  __m128i special = _mm_or_si128(
+      _mm_cmplt_epi8(v, _mm_set1_epi8(32)),
+      _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')),
+                   _mm_cmpeq_epi8(v, _mm_set1_epi8('\\'))));
+  unsigned mask = _mm_movemask_epi8(special);
+  _mm_storeu_si128((__m128i *)out, v);
+  return mask ? __builtin_ctz(mask) : 16;
+}
+#endif
+
 /* Each step emits at most 15 literals followed by a six-byte escape. */
 #define ASCII_STEP_ROOM (15 + 6)
 static inline Py_ssize_t ascii_run(const unsigned char *src, Py_ssize_t n,
@@ -468,20 +500,11 @@ static inline Py_ssize_t ascii_run(const unsigned char *src, Py_ssize_t n,
 #if defined(__SSE2__)
     if (n - i >= 16) {
       __m128i v = _mm_loadu_si128((const __m128i *)(src + i));
-      __m128i special = _mm_or_si128(
-          _mm_cmplt_epi8(v, _mm_set1_epi8(32)),
-          _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')),
-                       _mm_cmpeq_epi8(v, _mm_set1_epi8('\\'))));
-      unsigned mask = _mm_movemask_epi8(special);
-      _mm_storeu_si128((__m128i *)(out + used), v);
-      if (!mask) {
-        used += 16;
-        i += 16;
-        continue;
-      }
-      int skip = __builtin_ctz(mask);
+      int skip = copy_literals(v, out + used);
       i += skip;
       used += skip;
+      if (skip == 16)
+        continue;
     }
 #endif
     used += write_ascii(out + used, src[i++]);
@@ -522,7 +545,7 @@ static PyObject *escape_ascii(PyObject *self, PyObject *const *args,
   return result;
 }
 
-/* Only exact bytes and ASCII str are admitted, so the immutable tuple cannot
+/* Only exact bytes and str are admitted, so the immutable tuple cannot
    reference this iterator. A partial escape needs at most five more bytes. */
 typedef struct {
   PyObject_HEAD
@@ -535,6 +558,30 @@ typedef struct {
 static void blocks_dealloc(PyObject *self) {
   Py_DECREF(((JsonBlocks *)self)->parts);
   PyObject_Del(self);
+}
+
+/* Encode directly from CPython's canonical representation without creating
+   the string's persistent UTF-8 cache. Surrogates are rejected by the caller. */
+static inline int write_scalar(char *out, Py_UCS4 c) {
+  if (c < 128)
+    return write_ascii(out, (unsigned char)c);
+  unsigned char *dst = (unsigned char *)out;
+  if (c < 0x800) {
+    dst[0] = 0xc0 | (c >> 6);
+    dst[1] = 0x80 | (c & 63);
+    return 2;
+  }
+  int n = 3;
+  if (c < 0x10000) {
+    dst[0] = 0xe0 | (c >> 12);
+  } else {
+    dst[0] = 0xf0 | (c >> 18);
+    dst[1] = 0x80 | ((c >> 12) & 63);
+    n = 4;
+  }
+  dst[n - 2] = 0x80 | ((c >> 6) & 63);
+  dst[n - 1] = 0x80 | (c & 63);
+  return n;
 }
 
 static PyObject *blocks_next(PyObject *self) {
@@ -583,19 +630,42 @@ static PyObject *blocks_next(PyObject *self) {
       it->offset = 0;
       continue;
     }
-    const Py_UCS1 *data = PyUnicode_1BYTE_DATA(part);
-    if (room >= ASCII_STEP_ROOM) {
-      used += ascii_run(data, length, &i, out + used, room);
-      it->offset = i + 1;
-      continue;
-    }
-    unsigned char c = data[i];
-    it->offset++;
-    if (room >= 6) {
-      used += write_ascii(out + used, c);
+    if (PyUnicode_IS_ASCII(part) && room >= ASCII_STEP_ROOM) {
+      used += ascii_run(PyUnicode_1BYTE_DATA(part), length, &i, out + used, room);
     } else {
-      it->left = write_ascii(it->pending, c);
+      int kind = PyUnicode_KIND(part);
+      void *data = PyUnicode_DATA(part);
+      do {
+#if defined(__SSE2__)
+        if (length - i >= 16 && it->limit - used >= ASCII_STEP_ROOM) {
+          int skip = copy_literals(narrow16(data, kind, i), out + used);
+          i += skip;
+          used += skip;
+          if (skip == 16)
+            continue;
+        }
+#endif
+        Py_UCS4 c = PyUnicode_READ(kind, data, i);
+        if (c >= 0xd800 && c <= 0xdfff) {
+          it->index = count;
+          Py_DECREF(block);
+          PyObject *exc = PyObject_CallFunction(PyExc_UnicodeEncodeError, "sOnns",
+              "utf-8", part, i, i + 1, "surrogates not allowed");
+          if (exc) {
+            PyErr_SetObject(PyExc_UnicodeEncodeError, exc);
+            Py_DECREF(exc);
+          }
+          return NULL;
+        }
+        i++;
+        if (it->limit - used < 6) {
+          it->left = write_scalar(it->pending, c);
+          break;
+        }
+        used += write_scalar(out + used, c);
+      } while (i < length && used < it->limit);
     }
+    it->offset = i + 1;
   }
   if (!used) {
     Py_DECREF(block);
@@ -616,8 +686,8 @@ static PyTypeObject JsonBlocksType = {
     .tp_iternext = blocks_next,
 };
 
-static PyObject *json_ascii_blocks(PyObject *self, PyObject *const *args,
-                                   Py_ssize_t argc) {
+static PyObject *make_json_blocks(PyObject *const *args, Py_ssize_t argc,
+                                  int ascii_only) {
   if (argc != 2 || !PyTuple_CheckExact(args[0]) || !PyLong_CheckExact(args[1]))
     return PyErr_Format(PyExc_TypeError, "expected tuple and block size");
   Py_ssize_t limit = PyLong_AsSsize_t(args[1]);
@@ -632,11 +702,13 @@ static PyObject *json_ascii_blocks(PyObject *self, PyObject *const *args,
     PyObject *part = PyTuple_GET_ITEM(args[0], i);
     if (PyBytes_CheckExact(part)) {
       bound += Py_MIN(limit - bound, PyBytes_GET_SIZE(part));
-    } else if (PyUnicode_CheckExact(part) && PyUnicode_IS_ASCII(part)) {
+    } else if (PyUnicode_CheckExact(part) &&
+               (!ascii_only || PyUnicode_IS_ASCII(part))) {
       Py_ssize_t n = PyUnicode_GET_LENGTH(part);
       bound += n >= (limit - bound) / 6 ? limit - bound : n * 6 + 2;
     } else {
-      return PyErr_Format(PyExc_TypeError, "expected exact bytes or ASCII str");
+      return PyErr_Format(PyExc_TypeError, ascii_only ? "expected exact bytes or ASCII str"
+                                                      : "expected exact bytes or str");
     }
   }
   JsonBlocks *it = PyObject_New(JsonBlocks, &JsonBlocksType);
@@ -646,6 +718,16 @@ static PyObject *json_ascii_blocks(PyObject *self, PyObject *const *args,
   it->limit = bound;
   it->index = it->offset = it->left = 0;
   return (PyObject *)it;
+}
+
+static PyObject *json_ascii_blocks(PyObject *self, PyObject *const *args,
+                                   Py_ssize_t argc) {
+  return make_json_blocks(args, argc, 1);
+}
+
+static PyObject *json_utf8_blocks(PyObject *self, PyObject *const *args,
+                                  Py_ssize_t argc) {
+  return make_json_blocks(args, argc, 0);
 }
 
 /* Every lookup below uses an exact string in a map of exact string keys.
@@ -753,6 +835,8 @@ done:
 static PyMethodDef methods[] = {
     {"project_map_prefix", (PyCFunction)project_map_prefix, METH_FASTCALL,
      "project_map_prefix(records, tag, rules, /)\n--\n\nProject a prefix of tagged string maps and return (consumed, rows)."},
+    {"json_utf8_blocks", (PyCFunction)json_utf8_blocks, METH_FASTCALL,
+     "json_utf8_blocks(parts, block_size, /)\n--\n\nStream bytes and JSON-quoted Unicode strings as UTF-8 blocks."},
     {"json_ascii_blocks", (PyCFunction)json_ascii_blocks, METH_FASTCALL,
      "json_ascii_blocks(parts, block_size, /)\n--\n\nStream raw bytes and quoted "
      "ASCII strings into fixed-size bytes blocks."},
