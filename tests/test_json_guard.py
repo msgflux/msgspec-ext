@@ -827,3 +827,70 @@ def test_wide_size_counts_ascii_escapes_and_saturated_lanes(marker):
         expected = len(json.dumps(text, ensure_ascii=False).encode())
         assert guard.json_string_size(text, 0, len(text)) == expected - 2
         assert guard.json_size_step((text,), 0, 0, 4096) == (1, 0, expected)
+
+
+def test_chatml_groups_calls_and_detaches_containers():
+    message = {"type": "message", "role": "assistant", "content": "Olá"}
+    call = {"type": "function_call", "name": "read", "call_id": "a", "arguments": "{}"}
+    rows = [
+        {"type": "turn"},
+        message,
+        {"type": "reasoning", "text": "private"},
+        dict(message, visibility="commentary"),
+        {"type": "model_configuration"},
+        call,
+        dict(call, call_id="b"),
+        {"type": "function_call_output", "call_id": "a", "output": "🌍"},
+    ]
+    expected = [
+        {"role": "assistant", "content": "Olá"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": key,
+                    "type": "function",
+                    "function": {"name": "read", "arguments": "{}"},
+                }
+                for key in ("a", "b")
+            ],
+            "content": "Olá",
+        },
+        {"role": "tool", "tool_call_id": "a", "content": "🌍"},
+    ]
+    result = guard.project_chatml(rows)
+    assert msgspec.json.encode(result) == msgspec.json.encode(expected)
+    result[1]["tool_calls"][0]["function"].clear()
+    assert guard.project_chatml(rows) == expected
+    rows.clear()
+    assert result[-1] == expected[-1]
+
+
+def test_chatml_declines_unsupported_rows_without_hooks():
+    class Key(str):
+        def __eq__(self, other):
+            pytest.fail("unexpected comparison")
+
+        __hash__ = str.__hash__
+
+    message = {"type": "message", "role": "user", "content": "hello"}
+    call = {"type": "function_call", "name": "read", "call_id": "a", "arguments": "{}"}
+    for row in (
+        {Key("type"): "message"},
+        dict(message, content=[]),
+        dict(message, content=Key("text")),
+        dict(message, visibility="other"),
+        dict(message, phase="commentary"),
+        dict(call, provider_state={}),
+        dict(call, arguments=""),
+        dict(call, call_id=None),
+        {"type": "function_call_output", "output": {}, "call_id": "a"},
+        {"type": "unknown"},
+        None,
+    ):
+        assert guard.project_chatml([message, call, row]) is None
+    commentary = dict(message, role="assistant", visibility="commentary")
+    assert guard.project_chatml([call, commentary, call]) is None
+    assert guard.project_chatml([]) == []
+    with pytest.raises(TypeError):
+        guard.project_chatml(())
