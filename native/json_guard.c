@@ -418,15 +418,11 @@ static int json_range(PyObject *const *args, Py_ssize_t argc,
   return 1;
 }
 
-static inline int write_ascii(char *out, unsigned char c) {
+static inline int write_escape(char *out, unsigned char c) {
   static const char short_escape[128] = {
       ['"'] = '"', ['\\'] = '\\', ['\b'] = 'b', ['\f'] = 'f',
       ['\n'] = 'n', ['\r'] = 'r', ['\t'] = 't'};
   static const char hex[] = "0123456789abcdef";
-  if (!escape_extra[c]) {
-    out[0] = c;
-    return 1;
-  }
   out[0] = '\\';
   if (short_escape[c]) {
     out[1] = short_escape[c];
@@ -436,6 +432,14 @@ static inline int write_ascii(char *out, unsigned char c) {
   out[4] = hex[c >> 4];
   out[5] = hex[c & 15];
   return 6;
+}
+
+static inline int write_ascii(char *out, unsigned char c) {
+  if (!escape_extra[c]) {
+    out[0] = c;
+    return 1;
+  }
+  return write_escape(out, c);
 }
 
 #if defined(__SSE2__)
@@ -647,6 +651,33 @@ static inline Py_ssize_t ascii_run(const unsigned char *src, Py_ssize_t n,
   Py_ssize_t i = *offset, used = 0;
   while (i < n && room - used >= ASCII_STEP_ROOM) {
 #if defined(__SSE2__)
+    /* Consume one mask per vector. After each escape a speculative copy
+       restores the next literal run. The final copy can read one vector
+       ahead and write past 16 six-byte escapes. Only commit this vector. */
+    const Py_ssize_t lanes = 16;
+    if (n - i >= 2 * lanes && room - used >= 6 * lanes + lanes) {
+      __m128i v = _mm_loadu_si128((const __m128i *)(src + i));
+      unsigned mask = _mm_movemask_epi8(special_bytes(v));
+      _mm_storeu_si128((__m128i *)(out + used), v);
+      if (!mask) {
+        i += lanes;
+        used += lanes;
+        continue;
+      }
+      Py_ssize_t start = i;
+      do {
+        Py_ssize_t pos = start + __builtin_ctz(mask);
+        used += pos - i;
+        i = pos + 1;
+        used += write_escape(out + used, src[pos]);
+        mask &= mask - 1;
+        _mm_storeu_si128((__m128i *)(out + used),
+                         _mm_loadu_si128((const __m128i *)(src + i)));
+      } while (mask);
+      used += start + lanes - i;
+      i = start + lanes;
+      continue;
+    }
     if (n - i >= 16) {
       __m128i v = _mm_loadu_si128((const __m128i *)(src + i));
       int skip = copy_literals(v, out + used);

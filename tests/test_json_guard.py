@@ -1021,3 +1021,19 @@ def test_chatml_json_parts_bounds():
     assert guard.chatml_json_parts([{"type": "turn"}] * 65537, 512) is None
     row = {"type": "message", "role": "user", "content": "\ud800"}
     assert guard.chatml_json_parts([row], 512) is None
+
+
+@pytest.mark.parametrize("width", [111, 112, 113, 127, 128, 129, 65536])
+def test_ascii_mask_dense_escapes_and_buffer_edges(width):
+    import json
+
+    for count in (31, 32, 33, 63, 64, 65, 256):
+        for unit in ("\x00", '\n"\\\x0b\t', "abcdefghijklmno\r", "0123456789abcdef"):
+            text = (unit * count)[:count]
+            expected = json.dumps(text, ensure_ascii=False).encode()
+            assert guard.escape_ascii(text, 0, count) == expected[1:-1]
+            for pad in (0, 1, 15, 16):
+                data = b" " * pad + expected
+                assert list(guard.json_utf8_blocks((b" " * pad, text), width)) == [
+                    data[i : i + width] for i in range(0, len(data), width)
+                ]
