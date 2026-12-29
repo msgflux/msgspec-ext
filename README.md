@@ -499,6 +499,27 @@ It returns `None` for unsupported records, including provider state on
 messages or calls, non-text content and empty argument strings. Fall back
 to the original converter for the whole list in that case.
 
+When only the encoded ChatML list is needed, use `chatml_json_parts` to
+avoid building intermediate dictionaries. The example below encodes the
+same records as above and verifies the exact field order and escaping.
+
+```python
+import msgspec
+from msgspec_ext.json_guard import chatml_json_parts
+
+parts = chatml_json_parts(records, 512)
+if parts is not None:
+    data = b"".join(msgspec.json.encode(p) if isinstance(p, str) else p for p in parts)
+    assert data == msgspec.json.encode(messages)
+```
+
+Bytes contain JSON syntax and inline values. Strings at least `minimum`
+characters long are shared and still require JSON quoting. Pass a threshold
+from 13 through 10922 so fixed keys stay inline. An optional third argument
+accepts the same size cache as `project_chatml`. The helper declines inputs
+over 65536 records and unsupported projections with `None`. Use the regular
+converter on fallback. Part boundaries can differ from `json_text_parts`.
+
 ### Reusing JSON sizes across tool calls
 
 On native builds with `json_size_cache`, pass the same cache to projection

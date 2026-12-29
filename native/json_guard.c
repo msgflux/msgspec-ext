@@ -892,8 +892,6 @@ static int plain_keys(PyObject *map) {
   return 1;
 }
 
-#include "chatml.h"
-
 static int projection_rules(PyObject *rules) {
   Py_ssize_t pos = 0;
   PyObject *key, *spec;
@@ -1120,7 +1118,11 @@ static PyObject *json_text_parts(PyObject *self, PyObject *const *args,
   return result;
 }
 
+#include "chatml.h"
+
 static PyMethodDef methods[] = {
+    {"chatml_json_parts", (PyCFunction)chatml_json_parts, METH_FASTCALL,
+     "chatml_json_parts(records, minimum, cache=None, /)\n--\n\nProject plain ChatML directly into JSON bytes and shared strings."},
     {"json_size_cache", json_size_cache, METH_NOARGS,
      "json_size_cache()\n--\n\nCreate an empty bounded JSON size cache."},
     {"project_chatml", (PyCFunction)project_chatml, METH_FASTCALL,

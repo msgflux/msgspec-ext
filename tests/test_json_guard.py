@@ -889,6 +889,7 @@ def test_chatml_declines_unsupported_rows_without_hooks():
         None,
     ):
         assert guard.project_chatml([message, call, row]) is None
+        assert guard.chatml_json_parts([message, call, row], 512) is None
     commentary = dict(message, role="assistant", visibility="commentary")
     assert guard.project_chatml([call, commentary, call]) is None
     assert guard.project_chatml([]) == []
@@ -966,3 +967,57 @@ def test_size_cache_partial_offsets_and_maximum_expansion():
     for offset in (1, 0, 10921, 10922, 10923, 0, 21844, 0):
         args = ((text,), 0, offset, 1)
         assert guard.json_size_step(*args, cache) == guard.json_size_step(*args)
+
+
+def test_chatml_json_parts_preserve_grouping_and_key_order():
+    from itertools import product
+
+    message = {"type": "message", "role": "assistant", "content": 'Olá "🌍"'}
+    rows = [
+        message,
+        dict(message, visibility="commentary"),
+        {"type": "function_call", "call_id": "a", "name": "read", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "a", "output": "x" * 13},
+        {"type": "reasoning"},
+    ]
+    for seq in product(rows, repeat=4):
+        projected = guard.project_chatml(list(seq))
+        parts = guard.chatml_json_parts(list(seq), 13)
+        if projected is None:
+            assert parts is None
+        else:
+            assert parts == guard.json_text_parts(projected, 13, 64)
+    assert guard.chatml_json_parts([], 512) == (b"[]",)
+
+
+def test_chatml_json_parts_lifetime_rollover_and_size():
+    text = '🌍"\n' * 4096
+    row = {"type": "message", "role": "user", "content": "x" * 500}
+    records = [row] * 400 + [dict(row, content=text)]
+    expected = msgspec.json.encode(guard.project_chatml(records))
+    cache = guard.json_size_cache()
+    parts = guard.chatml_json_parts(records, 512, cache)
+    records.clear()
+    row.clear()
+    assert parts[-2] is text
+    assert (
+        b"".join(msgspec.json.encode(p) if type(p) is str else p for p in parts)
+        == expected
+    )
+    index = offset = total = 0
+    while index < len(parts):
+        index, offset, size = guard.json_size_step(parts, index, offset, 4096, cache)
+        total += size
+    assert total == len(expected)
+
+
+def test_chatml_json_parts_bounds():
+    for minimum in (0, 12, 10923):
+        with pytest.raises(ValueError):
+            guard.chatml_json_parts([], minimum)
+    for args in (([],), ((), 512), ([], True), ([], 512, object())):
+        with pytest.raises(TypeError):
+            guard.chatml_json_parts(*args)
+    assert guard.chatml_json_parts([{"type": "turn"}] * 65537, 512) is None
+    row = {"type": "message", "role": "user", "content": "\ud800"}
+    assert guard.chatml_json_parts([row], 512) is None
