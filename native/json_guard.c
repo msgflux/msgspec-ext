@@ -6,6 +6,9 @@
 #endif
 #define LIMIT 64
 #define WALK_BUDGET 65536
+#define TEXT_BUFFER 65536
+#define SIZE_SLICE (TEXT_BUFFER / 6)
+#define SIZE_STEPS 4096
 #define MATCH_LIMIT 64
 #ifdef Py_GIL_DISABLED
 #error "json_guard requires a GIL-enabled CPython"
@@ -489,12 +492,7 @@ static inline int count_extra(Py_UCS4 c, Py_ssize_t *size) {
   return 1;
 }
 
-static PyObject *json_string_size(PyObject *self, PyObject *const *args,
-                                  Py_ssize_t argc) {
-  Py_ssize_t start, stop;
-  if (!json_range(args, argc, &start, &stop))
-    return NULL;
-  PyObject *text = args[0];
+static Py_ssize_t escaped_size(PyObject *text, Py_ssize_t start, Py_ssize_t stop) {
   Py_ssize_t size = stop - start;
 #if defined(__SSE2__)
   /* One byte per character has already been counted. */
@@ -522,7 +520,7 @@ static PyObject *json_string_size(PyObject *self, PyObject *const *args,
     while (mask) {
       Py_UCS4 c = PyUnicode_READ(width, src, start + __builtin_ctz(mask));
       if (!count_extra(c, &size))
-        Py_RETURN_NONE;
+        return -1;
       mask &= mask - 1;
     }
   }
@@ -537,10 +535,81 @@ static PyObject *json_string_size(PyObject *self, PyObject *const *args,
     for (Py_ssize_t i = start; i < stop; i++) {
       Py_UCS4 c = PyUnicode_READ(kind, data, i);
       if (!count_extra(c, &size))
-        Py_RETURN_NONE;
+        return -1;
     }
   }
+  return size;
+}
+
+static PyObject *json_string_size(PyObject *self, PyObject *const *args,
+                                  Py_ssize_t argc) {
+  Py_ssize_t start, stop;
+  if (!json_range(args, argc, &start, &stop))
+    return NULL;
+  PyObject *text = args[0];
+  Py_ssize_t size = escaped_size(text, start, stop);
+  if (size < 0)
+    Py_RETURN_NONE;
   return PyLong_FromSsize_t(size);
+}
+
+static PyObject *json_size_step(PyObject *self, PyObject *const *args,
+                                Py_ssize_t argc) {
+  if (argc != 4 || !PyTuple_CheckExact(args[0]) || !PyLong_CheckExact(args[1]) ||
+      !PyLong_CheckExact(args[2]) || !PyLong_CheckExact(args[3])) {
+    PyErr_SetString(PyExc_TypeError, "expected parts tuple, index, offset and budget");
+    return NULL;
+  }
+  Py_ssize_t i = PyLong_AsSsize_t(args[1]);
+  if (PyErr_Occurred())
+    return NULL;
+  Py_ssize_t offset = PyLong_AsSsize_t(args[2]);
+  if (PyErr_Occurred())
+    return NULL;
+  Py_ssize_t budget = PyLong_AsSsize_t(args[3]);
+  if (PyErr_Occurred())
+    return NULL;
+  Py_ssize_t count = PyTuple_GET_SIZE(args[0]), size = 0;
+  if (budget <= 0 || i < 0 || i > count || offset < 0 || (i == count && offset))
+    goto invalid;
+  /* Bound work even on runs of empty byte fragments. */
+  for (int steps = 0; i < count && size < budget && steps < SIZE_STEPS; steps++) {
+    PyObject *part = PyTuple_GET_ITEM(args[0], i);
+    Py_ssize_t add;
+    if (PyBytes_CheckExact(part)) {
+      if (offset)
+        goto invalid;
+      add = PyBytes_GET_SIZE(part);
+      i++;
+    } else if (PyUnicode_CheckExact(part)) {
+      Py_ssize_t length = PyUnicode_GET_LENGTH(part);
+      if (offset && offset >= length)
+        goto invalid;
+      Py_ssize_t stop = length - offset > SIZE_SLICE ? offset + SIZE_SLICE : length;
+      add = escaped_size(part, offset, stop);
+      if (add < 0)
+        Py_RETURN_NONE;
+      if (!offset)
+        add += 2;
+      offset = stop;
+      if (offset == length) {
+        offset = 0;
+        i++;
+      }
+    } else {
+      PyErr_SetString(PyExc_TypeError, "expected exact bytes or str");
+      return NULL;
+    }
+    if (add > PY_SSIZE_T_MAX - size) {
+      PyErr_SetString(PyExc_OverflowError, "JSON size exceeds platform limit");
+      return NULL;
+    }
+    size += add;
+  }
+  return Py_BuildValue("(nnn)", i, offset, size);
+invalid:
+  PyErr_SetString(PyExc_ValueError, "invalid JSON cursor or budget");
+  return NULL;
 }
 
 /* Each step emits at most 15 literals followed by a six-byte escape. */
@@ -893,7 +962,6 @@ typedef struct {
   int budget;
 } TextParts;
 
-#define TEXT_BUFFER 65536
 static int text_flush(TextParts *s) {
   if (!s->used)
     return 1;
@@ -1035,6 +1103,9 @@ static PyMethodDef methods[] = {
     {"escape_ascii", (PyCFunction)escape_ascii, METH_FASTCALL,
      "escape_ascii(text, start, stop, /)\n--\n\nEscape an ASCII range as "
      "JSON bytes without quotes, or return None for non-ASCII."},
+    {"json_size_step", (PyCFunction)json_size_step, METH_FASTCALL,
+     "json_size_step(parts, index, offset, budget, /)\n--\n\nReturn the next cursor "
+     "and byte count, or None for invalid Unicode."},
     {"json_string_size", (PyCFunction)json_string_size, METH_FASTCALL,
      "json_string_size(text, start, stop, /)\n--\n\nCount escaped UTF-8 bytes "
      "excluding quotes, or return None for surrogates."},
