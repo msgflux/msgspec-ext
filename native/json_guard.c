@@ -556,8 +556,18 @@ static PyObject *json_string_size(PyObject *self, PyObject *const *args,
   return PyLong_FromSsize_t(size);
 }
 
+#include "json_sizes.h"
+
 static PyObject *json_size_step(PyObject *self, PyObject *const *args,
                                 Py_ssize_t argc) {
+  SizeCache *cache = NULL;
+  if (argc == 5) {
+    if (args[4] != Py_None && !Py_IS_TYPE(args[4], &SizeCacheType))
+      return PyErr_Format(PyExc_TypeError, "expected a JSON size cache");
+    if (args[4] != Py_None)
+      cache = (SizeCache *)args[4];
+    argc--;
+  }
   if (argc != 4 || !PyTuple_CheckExact(args[0]) || !PyLong_CheckExact(args[1]) ||
       !PyLong_CheckExact(args[2]) || !PyLong_CheckExact(args[3])) {
     PyErr_SetString(PyExc_TypeError, "expected parts tuple, index, offset and budget");
@@ -589,9 +599,24 @@ static PyObject *json_size_step(PyObject *self, PyObject *const *args,
       if (offset && offset >= length)
         goto invalid;
       Py_ssize_t stop = length - offset > SIZE_SLICE ? offset + SIZE_SLICE : length;
-      add = escaped_size(part, offset, stop);
-      if (add < 0)
-        Py_RETURN_NONE;
+      /* Reuse only canonical slices. Arbitrary starting offsets remain
+         valid and must neither consume nor populate another cursor's slot. */
+      SizeEntry *slot = NULL;
+      if (cache && offset % SIZE_SLICE == 0) {
+        Py_ssize_t slice = offset / SIZE_SLICE;
+        slot = size_slot(cache, part, slice);
+        if (slot->text != part || slot->slice != slice)
+          slot = NULL;
+      }
+      if (slot && slot->bytes) {
+        add = slot->bytes;
+      } else {
+        add = escaped_size(part, offset, stop);
+        if (add < 0)
+          Py_RETURN_NONE;
+        if (slot)
+          slot->bytes = (uint16_t)add;
+      }
       if (!offset)
         add += 2;
       offset = stop;
@@ -1096,8 +1121,10 @@ static PyObject *json_text_parts(PyObject *self, PyObject *const *args,
 }
 
 static PyMethodDef methods[] = {
-    {"project_chatml", project_chatml, METH_O,
-     "project_chatml(records, /)\n--\n\nProject plain ChatML without reasoning, or return None."},
+    {"json_size_cache", json_size_cache, METH_NOARGS,
+     "json_size_cache()\n--\n\nCreate an empty bounded JSON size cache."},
+    {"project_chatml", (PyCFunction)project_chatml, METH_FASTCALL,
+     "project_chatml(records, cache=None, /)\n--\n\nProject plain ChatML without reasoning, or return None."},
     {"project_map_prefix", (PyCFunction)project_map_prefix, METH_FASTCALL,
      "project_map_prefix(records, tag, rules, /)\n--\n\nProject a prefix of tagged string maps and return (consumed, rows)."},
     {"json_text_parts", (PyCFunction)json_text_parts, METH_FASTCALL,
@@ -1111,7 +1138,7 @@ static PyMethodDef methods[] = {
      "escape_ascii(text, start, stop, /)\n--\n\nEscape an ASCII range as "
      "JSON bytes without quotes, or return None for non-ASCII."},
     {"json_size_step", (PyCFunction)json_size_step, METH_FASTCALL,
-     "json_size_step(parts, index, offset, budget, /)\n--\n\nReturn the next cursor "
+     "json_size_step(parts, index, offset, budget, cache=None, /)\n--\n\nReturn the next cursor "
      "and byte count, or None for invalid Unicode."},
     {"json_string_size", (PyCFunction)json_string_size, METH_FASTCALL,
      "json_string_size(text, start, stop, /)\n--\n\nCount escaped UTF-8 bytes "
@@ -1152,6 +1179,8 @@ static PyMethodDef methods[] = {
 static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "json_guard", NULL,
                                     -1, methods};
 PyMODINIT_FUNC PyInit_json_guard(void) {
+  if (PyType_Ready(&SizeCacheType) < 0)
+    return NULL;
   if (PyType_Ready(&AsciiBufferType) < 0 || PyType_Ready(&JsonBlocksType) < 0)
     return NULL;
   return PyModule_Create(&module);
