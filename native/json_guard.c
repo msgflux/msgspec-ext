@@ -415,30 +415,6 @@ static int json_range(PyObject *const *args, Py_ssize_t argc,
   return 1;
 }
 
-static PyObject *json_string_size(PyObject *self, PyObject *const *args,
-                                  Py_ssize_t argc) {
-  Py_ssize_t start, stop;
-  if (!json_range(args, argc, &start, &stop))
-    return NULL;
-  PyObject *text = args[0];
-  Py_ssize_t size = stop - start;
-  if (PyUnicode_IS_ASCII(text)) {
-    const Py_UCS1 *data = PyUnicode_1BYTE_DATA(text);
-    for (Py_ssize_t i = start; i < stop; i++)
-      size += escape_extra[data[i]];
-  } else {
-    int kind = PyUnicode_KIND(text);
-    void *data = PyUnicode_DATA(text);
-    for (Py_ssize_t i = start; i < stop; i++) {
-      Py_UCS4 c = PyUnicode_READ(kind, data, i);
-      if (c >= 0xd800 && c <= 0xdfff)
-        Py_RETURN_NONE;
-      size += c < 128 ? escape_extra[c] : 1 + (c >= 0x800) + (c >= 0x10000);
-    }
-  }
-  return PyLong_FromSsize_t(size);
-}
-
 static inline int write_ascii(char *out, unsigned char c) {
   static const char short_escape[128] = {
       ['"'] = '"', ['\\'] = '\\', ['\b'] = 'b', ['\f'] = 'f',
@@ -478,18 +454,94 @@ static inline __m128i narrow16(const void *data, int kind, Py_ssize_t i) {
                       _mm_loadu_si128((const __m128i *)(p + 12))));
 }
 
-/* Caller supplies at least sixteen writable bytes and advances only past
-   literals. Any speculative stores beyond them are overwritten or trimmed. */
-static inline int copy_literals(__m128i v, char *out) {
-  __m128i special = _mm_or_si128(
+static inline __m128i special_bytes(__m128i v) {
+  return _mm_or_si128(
       _mm_cmplt_epi8(v, _mm_set1_epi8(32)),
       _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8('"')),
                    _mm_cmpeq_epi8(v, _mm_set1_epi8('\\'))));
-  unsigned mask = _mm_movemask_epi8(special);
+}
+
+/* Short escapes are control codes 8..13 except vertical tab (11).
+   Subtracting 8 wraps smaller bytes above the unsigned range 0..5. */
+static inline __m128i latin1_extra(__m128i v) {
+  __m128i ctrl = _mm_cmpeq_epi8(_mm_min_epu8(v, _mm_set1_epi8(31)), v);
+  __m128i offset = _mm_sub_epi8(v, _mm_set1_epi8(8));
+  __m128i short_range =
+      _mm_cmpeq_epi8(_mm_min_epu8(offset, _mm_set1_epi8(5)), offset);
+  __m128i extended = _mm_or_si128(_mm_andnot_si128(short_range, ctrl),
+                                 _mm_cmpeq_epi8(v, _mm_set1_epi8(11)));
+  return _mm_sub_epi8(_mm_and_si128(extended, _mm_set1_epi8(4)), special_bytes(v));
+}
+
+/* Caller supplies at least sixteen writable bytes and advances only past
+   literals. Any speculative stores beyond them are overwritten or trimmed. */
+static inline int copy_literals(__m128i v, char *out) {
+  unsigned mask = _mm_movemask_epi8(special_bytes(v));
   _mm_storeu_si128((__m128i *)out, v);
   return mask ? __builtin_ctz(mask) : 16;
 }
 #endif
+
+static inline int count_extra(Py_UCS4 c, Py_ssize_t *size) {
+  if (c >= 0xd800 && c <= 0xdfff)
+    return 0;
+  *size += c < 128 ? escape_extra[c] : 1 + (c >= 0x800) + (c >= 0x10000);
+  return 1;
+}
+
+static PyObject *json_string_size(PyObject *self, PyObject *const *args,
+                                  Py_ssize_t argc) {
+  Py_ssize_t start, stop;
+  if (!json_range(args, argc, &start, &stop))
+    return NULL;
+  PyObject *text = args[0];
+  Py_ssize_t size = stop - start;
+#if defined(__SSE2__)
+  /* One byte per character has already been counted. */
+  int width = PyUnicode_KIND(text);
+  const void *src = PyUnicode_DATA(text);
+  if (width == PyUnicode_1BYTE_KIND) {
+    const __m128i zero = _mm_setzero_si128();
+    __m128i totals = zero;
+    for (; stop - start >= 16; start += 16) {
+      __m128i v = narrow16(src, width, start);
+      /* Each special byte contributes one. Subtracting an all-ones
+         comparison mask adds one to a lane. Long escapes add four more. */
+      totals = _mm_add_epi64(totals, _mm_sad_epu8(latin1_extra(v), zero));
+    }
+    uint64_t lanes[2];
+    _mm_storeu_si128((__m128i *)lanes, totals);
+    size += lanes[0] + lanes[1];
+  }
+  /* For wide strings skip literal runs. Switch to the scalar loop when
+     every lane needs inspection, as in a dense run of non-ASCII text. */
+  for (; stop - start >= 16; start += 16) {
+    unsigned mask = _mm_movemask_epi8(special_bytes(narrow16(src, width, start)));
+    if (mask == 0xffff)
+      break;
+    while (mask) {
+      Py_UCS4 c = PyUnicode_READ(width, src, start + __builtin_ctz(mask));
+      if (!count_extra(c, &size))
+        Py_RETURN_NONE;
+      mask &= mask - 1;
+    }
+  }
+#endif
+  if (PyUnicode_IS_ASCII(text)) {
+    const Py_UCS1 *data = PyUnicode_1BYTE_DATA(text);
+    for (Py_ssize_t i = start; i < stop; i++)
+      size += escape_extra[data[i]];
+  } else {
+    int kind = PyUnicode_KIND(text);
+    void *data = PyUnicode_DATA(text);
+    for (Py_ssize_t i = start; i < stop; i++) {
+      Py_UCS4 c = PyUnicode_READ(kind, data, i);
+      if (!count_extra(c, &size))
+        Py_RETURN_NONE;
+    }
+  }
+  return PyLong_FromSsize_t(size);
+}
 
 /* Each step emits at most 15 literals followed by a six-byte escape. */
 #define ASCII_STEP_ROOM (15 + 6)

@@ -759,3 +759,19 @@ def test_json_text_parts_declines_unsupported_without_hooks():
         cycle,
     ]:
         assert guard.json_text_parts(["s" * 512, bad], 512, 64) is None
+
+
+@pytest.mark.parametrize("suffix", ["", "á", "中", "🌍"])
+def test_json_size_vector_lanes_and_tails(suffix):
+    import json
+
+    text = "".join(map(chr, range(256))) + suffix * 48 + "end"
+    for start in range(16):
+        for trim in range(16):
+            stop = len(text) - trim
+            encoded = json.dumps(text[start:stop], ensure_ascii=False).encode()
+            assert guard.json_string_size(text, start, stop) == len(encoded) - 2
+    for lane in range(16):
+        text = "x" * lane + "\ud800" + "a" * 32 + suffix
+        assert guard.json_string_size(text, 0, 32) is None
+        assert guard.json_string_size(text, lane + 1, lane + 17) == 16
