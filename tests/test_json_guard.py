@@ -720,6 +720,20 @@ def test_json_text_parts_roundtrip_retains_only_shared_strings():
     assert b"".join(guard.json_utf8_blocks(parts, 37)) == expected
 
 
+def test_json_text_parts_inline_vector_boundaries():
+    import json
+
+    for special in ('"', "\\", "\x00", "á", "中", "🌍"):
+        for n in range(33):
+            text = "a" * n + special + "b" * (32 - n)
+            rows = [{text: text}]
+            expected = json.dumps(
+                rows, ensure_ascii=False, separators=(",", ":")
+            ).encode()
+            assert b"".join(guard.json_text_parts(rows, 512, 2)) == expected
+    assert guard.json_text_parts("a" * 15 + "\ud800" + "b" * 16, 512, 1) is None
+
+
 def test_json_text_parts_rollover_and_bounds():
     import json
 

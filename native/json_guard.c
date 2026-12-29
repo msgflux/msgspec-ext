@@ -936,10 +936,19 @@ static int text_string(TextParts *s, PyObject *str) {
   int kind = PyUnicode_KIND(str);
   void *data = PyUnicode_DATA(str);
   Py_ssize_t i = 0;
-  if (PyUnicode_IS_ASCII(str))
-    s->used += ascii_run(data, n, &i, s->buf + s->used, s->capacity - s->used);
-  for (; i < n; i++) {
+  while (i < n) {
+#if defined(__SSE2__)
+    /* text_room reserved six bytes per remaining code point. */
+    if (n - i >= 16) {
+      int skip = copy_literals(narrow16(data, kind, i), s->buf + s->used);
+      i += skip;
+      s->used += skip;
+      if (skip == 16)
+        continue;
+    }
+#endif
     Py_UCS4 c = PyUnicode_READ(kind, data, i);
+    i++;
     if (c >= 0xd800 && c <= 0xdfff)
       return 0;
     s->used += write_scalar(s->buf + s->used, c);
