@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-29
+
+### Added
+- Added `json_guard.json_size_cache` and optional cache arguments to `project_chatml` and `json_size_step` for reusing the escaped sizes of immutable text slices.
+
 ## [0.17.0] - 2026-12-29
 
 ### Added
@@ -286,7 +291,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bulk validation in C via msgspec (zero Python loops)
 - Cached encoders/decoders for repeated use
 
-[Unreleased]: https://github.com/msgflux/msgspec-ext/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/msgflux/msgspec-ext/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/msgflux/msgspec-ext/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/msgflux/msgspec-ext/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/msgflux/msgspec-ext/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/msgflux/msgspec-ext/compare/v0.15.0...v0.15.1
