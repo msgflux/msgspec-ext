@@ -702,3 +702,60 @@ def test_json_utf8_blocks_reject_surrogates_lazily(surrogate):
     assert list(it) == []
     with pytest.raises(TypeError):
         guard.json_utf8_blocks((bytearray(),), 3)
+
+
+def test_json_text_parts_roundtrip_retains_only_shared_strings():
+    import json
+
+    text = "ação🌍" * 200
+    short = 'x\n\\\x00"中' * 20
+    child = {"value": text, "escaped": short, "flags": [True, False, None]}
+    rows = [child, child, {text: "key"}]
+    expected = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()
+    parts = guard.json_text_parts(rows, 512, 3)
+    child.clear()
+    rows.clear()
+    assert sum(part is text for part in parts) == 3
+    assert all(type(p) is bytes or p is text for p in parts)
+    assert b"".join(guard.json_utf8_blocks(parts, 37)) == expected
+
+
+def test_json_text_parts_rollover_and_bounds():
+    import json
+
+    rows = ["\x00" * 511, "a" * 511, "á" * 511, "中" * 511, "🌍" * 511] * 40
+    parts = guard.json_text_parts(rows, 512, 1)
+    assert len(parts) > 1
+    assert all(type(p) is bytes and 0 < len(p) <= 65536 for p in parts)
+    assert (
+        b"".join(parts)
+        == json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()
+    )
+    assert guard.json_text_parts([""], 1, 0) is None
+    assert guard.json_text_parts([None] * 65536, 512, 64) is None
+    assert guard.json_text_parts("x", 1, 0) == ("x",)
+    for args in [(0, 1), (10923, 1), (512, -1), (512, 65)]:
+        with pytest.raises(ValueError):
+            guard.json_text_parts(rows, *args)
+
+
+def test_json_text_parts_declines_unsupported_without_hooks():
+    class Custom(str):
+        def __str__(self):
+            raise AssertionError
+
+    cycle = []
+    cycle.append(cycle)
+    for bad in [
+        1,
+        0.5,
+        b"",
+        (),
+        object(),
+        {1: "x"},
+        {Custom("x"): True},
+        Custom("a"),
+        "\ud800",
+        cycle,
+    ]:
+        assert guard.json_text_parts(["s" * 512, bad], 512, 64) is None

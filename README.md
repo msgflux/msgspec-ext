@@ -120,6 +120,31 @@ This escapes the selected text, including both literal quote characters.
 For streaming, put one pair of JSON quotes around the entire sequence of
 fragments. Bound each range since a control character may need six bytes.
 
+### Snapshotting text records for JSON streaming
+
+The optional native helper `json_text_parts(value, minimum, depth)` snapshots
+a tree of plain lists, string-keyed dictionaries, strings, booleans and
+`None`. It emits compact JSON bytes in chunks of up to 64 KiB and retains
+strings at least `minimum` characters long by reference for later escaping.
+
+```python
+from msgspec_ext.json_guard import json_text_parts, json_utf8_blocks
+
+records = [{"message": "Olá 🌍" * 200, "done": True}]
+parts = json_text_parts(records, 512, 64)
+if parts is not None:
+    records.clear()
+    body = b"".join(json_utf8_blocks(parts, 65536))
+```
+
+Here the snapshot survives clearing the original list. Consume blocks
+individually for bounded uploads. Use the normal serializer when the helper
+is unavailable or returns `None`, including for numbers, unsupported types,
+cycles, excess depth or more than 65,536 values. Keys do not count toward
+the value budget. The root is at depth zero. Accepted limits are 1 to 10,922
+characters and 0 to 64 levels. Invalid inline surrogates cause a fallback.
+Shared strings are validated when emitted.
+
 ### Streaming JSON blocks
 
 The optional `json_ascii_blocks(parts, block_size)` iterator copies exact
