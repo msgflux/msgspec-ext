@@ -789,3 +789,30 @@ def test_json_size_vector_lanes_and_tails(suffix):
         text = "x" * lane + "\ud800" + "a" * 32 + suffix
         assert guard.json_string_size(text, 0, 32) is None
         assert guard.json_string_size(text, lane + 1, lane + 17) == 16
+
+
+@pytest.mark.parametrize("budget", [1, 4096, 262144])
+def test_json_size_step_matches_stream(budget):
+    parts = (b"[", "", b",", 'a🌍中\n"\\á\0' * 20000, b"]")
+    index = offset = size = 0
+    while index < len(parts):
+        i, j, count = guard.json_size_step(parts, index, offset, budget)
+        assert (i, j) > (index, offset)
+        index, offset = i, j
+        size += count
+    assert size == sum(map(len, guard.json_utf8_blocks(parts, 65536)))
+    assert guard.json_size_step(parts, index, offset, budget) == (len(parts), 0, 0)
+
+
+def test_json_size_step_bounds_and_validation():
+    assert guard.json_size_step((b"",) * 5000, 0, 0, 1) == (4096, 0, 0)
+    assert guard.json_size_step(("x" * 12000 + "\ud800",), 0, 0, 20000) is None
+    for cursor in [(-1, 0), (3, 0), (0, 1), (1, -1), (1, 2), (2, 1)]:
+        with pytest.raises(ValueError):
+            guard.json_size_step((b"", "ab"), *cursor, 1)
+    with pytest.raises(ValueError):
+        guard.json_size_step((), 0, 0, 0)
+    with pytest.raises(TypeError):
+        guard.json_size_step((1,), 0, 0, 1)
+    with pytest.raises(TypeError):
+        guard.json_size_step([], 0, 0, 1)

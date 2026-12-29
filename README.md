@@ -145,6 +145,29 @@ the value budget. The root is at depth zero. Accepted limits are 1 to 10,922
 characters and 0 to 64 levels. Invalid inline surrogates cause a fallback.
 Shared strings are validated when emitted.
 
+To count the same bytes without materializing the upload, resume from the
+cursor returned by each call. This loop measures the snapshot above.
+
+```python
+from msgspec_ext.json_guard import json_size_step
+
+if parts is not None:
+    index = offset = size = 0
+    while index < len(parts):
+        step = json_size_step(parts, index, offset, 256 * 1024)
+        if step is None:
+            raise ValueError("Invalid Unicode in JSON body")
+        index, offset, count = step
+        size += count
+    assert size == len(body)
+```
+
+Use the same tuple of exact bytes and strings throughout. The cursor holds
+the part index and character offset. The count includes quotes and escapes.
+The positive byte budget is a target. Each step finishes the current bytes
+fragment or string slice (up to 10,922 characters) and handles at most 4,096
+fragments or slices. Async callers can yield control between steps.
+
 ### Streaming JSON blocks
 
 The optional `json_ascii_blocks(parts, block_size)` iterator copies exact
