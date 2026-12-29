@@ -764,6 +764,32 @@ static inline int write_scalar(char *out, Py_UCS4 c) {
   return n;
 }
 
+#if defined(__SSE2__)
+/* Specialize the vector loop once per CPython string width. Leave the
+   final characters, partial escapes and any surrogate to blocks_next so
+   the scalar path keeps its cursor and lazy Unicode error semantics. */
+static inline Py_ssize_t wide_run(const void *data, int kind, Py_ssize_t length,
+                                   Py_ssize_t *offset, char *out, Py_ssize_t room) {
+  Py_ssize_t i = *offset, used = 0;
+  while (length - i >= 16 && room - used >= ASCII_STEP_ROOM) {
+    int skip = copy_literals(narrow16(data, kind, i), out + used);
+    i += skip;
+    used += skip;
+    if (skip == 16)
+      continue;
+    Py_UCS4 c = PyUnicode_READ(kind, data, i);
+    if (c >= 0xd800 && c <= 0xdfff)
+      break;
+    /* An ASCII lane stopped by special_bytes always requires escaping. */
+    used += c < 128 ? write_escape(out + used, (unsigned char)c)
+                    : write_scalar(out + used, c);
+    i++;
+  }
+  *offset = i;
+  return used;
+}
+#endif
+
 static PyObject *blocks_next(PyObject *self) {
   JsonBlocks *it = (JsonBlocks *)self;
   Py_ssize_t count = PyTuple_GET_SIZE(it->parts);
@@ -815,16 +841,17 @@ static PyObject *blocks_next(PyObject *self) {
     } else {
       int kind = PyUnicode_KIND(part);
       void *data = PyUnicode_DATA(part);
-      do {
 #if defined(__SSE2__)
-        if (length - i >= 16 && it->limit - used >= ASCII_STEP_ROOM) {
-          int skip = copy_literals(narrow16(data, kind, i), out + used);
-          i += skip;
-          used += skip;
-          if (skip == 16)
-            continue;
-        }
+      if (length - i >= 16 && room >= ASCII_STEP_ROOM) {
+        if (kind == PyUnicode_2BYTE_KIND)
+          used += wide_run(data, PyUnicode_2BYTE_KIND, length, &i, out + used, room);
+        else if (kind == PyUnicode_1BYTE_KIND)
+          used += wide_run(data, PyUnicode_1BYTE_KIND, length, &i, out + used, room);
+        else
+          used += wide_run(data, PyUnicode_4BYTE_KIND, length, &i, out + used, room);
+      }
 #endif
+      while (i < length && used < it->limit) {
         Py_UCS4 c = PyUnicode_READ(kind, data, i);
         if (c >= 0xd800 && c <= 0xdfff) {
           it->index = count;
@@ -843,7 +870,7 @@ static PyObject *blocks_next(PyObject *self) {
           break;
         }
         used += write_scalar(out + used, c);
-      } while (i < length && used < it->limit);
+      }
     }
     it->offset = i + 1;
   }
