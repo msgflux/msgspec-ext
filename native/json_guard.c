@@ -950,6 +950,77 @@ static int plain_keys(PyObject *map) {
   return 1;
 }
 
+static int apply_record(PyObject *row, PyObject *const *args, PyObject *pending) {
+  if (!plain_keys(row))
+    return 0;
+  PyObject *id = PyDict_GetItemWithError(row, args[3]);
+  if (!id || id == Py_None ||
+      (PyUnicode_CheckExact(id) && !PyUnicode_GET_LENGTH(id)))
+    id = PyDict_GetItemWithError(row, args[4]);
+  if (!id || id == Py_None)
+    return !PyErr_Occurred();
+  if (!PyUnicode_CheckExact(id))
+    return 0;
+  if (!PyUnicode_GET_LENGTH(id))
+    return 1;
+  PyObject *tag = PyDict_GetItemWithError(row, args[2]);
+  if (!tag)
+    return !PyErr_Occurred();
+  if (!PyUnicode_CheckExact(tag))
+    return 0;
+  PyObject *action = PyDict_GetItemWithError(args[5], tag);
+  if (action == Py_True)
+    return PyDict_SetItem(pending, id, row) == 0;
+  if (action == Py_False && PyDict_GetItemWithError(pending, id))
+    return PyDict_DelItem(pending, id) == 0;
+  return !PyErr_Occurred();
+}
+
+/* Fold a tagged log from a known empty boundary. Validate exact string keys
+   before lookups so that even hash collisions cannot run Python callbacks. */
+static PyObject *pending_records(PyObject *self, PyObject *const *args,
+                                 Py_ssize_t argc) {
+  if (argc != 6 || !PyList_CheckExact(args[0]) || !PyLong_CheckExact(args[1]) ||
+      !PyUnicode_CheckExact(args[2]) || !PyUnicode_CheckExact(args[3]) ||
+      !PyUnicode_CheckExact(args[4]) || !PyDict_CheckExact(args[5]))
+    return PyErr_Format(PyExc_TypeError,
+                        "expected list, int, three strings and dict");
+  Py_ssize_t start = PyLong_AsSsize_t(args[1]);
+  if (start == -1 && PyErr_Occurred())
+    return NULL;
+  PyObject *items = args[0], *rules = args[5];
+  /* Allocate before borrowing records or checking rules. */
+  PyObject *pending = PyDict_New(), *result = NULL;
+  if (!pending)
+    return NULL;
+  Py_ssize_t stop = PyList_GET_SIZE(items), through = start, pos = 0;
+  if (start < 0 || start > stop) {
+    PyErr_SetString(PyExc_ValueError, "start outside records");
+    goto done;
+  }
+  PyObject *key, *value;
+  while (PyDict_Next(rules, &pos, &key, &value)) {
+    if (!PyUnicode_CheckExact(key) || !PyBool_Check(value)) {
+      PyErr_SetString(PyExc_TypeError, "expected string tags and boolean actions");
+      goto done;
+    }
+  }
+  for (Py_ssize_t i = start; i < stop; i++) {
+    if (!apply_record(PyList_GET_ITEM(items, i), args, pending))
+      goto decline;
+    if (PyDict_GET_SIZE(pending) == 0)
+      through = i + 1;
+  }
+  result = Py_BuildValue("nO", through, pending);
+  goto done;
+decline:
+  if (!PyErr_Occurred())
+    result = Py_NewRef(Py_None);
+done:
+  Py_DECREF(pending);
+  return result;
+}
+
 static int projection_rules(PyObject *rules) {
   Py_ssize_t pos = 0;
   PyObject *key, *spec;
@@ -1217,6 +1288,9 @@ static PyMethodDef methods[] = {
     {"distinct_strings", (PyCFunction)distinct_strings, METH_FASTCALL,
      "distinct_strings(records, field, /)\n--\n\nCollect distinct nonempty "
      "strings in first occurrence order, or return None."},
+    {"pending_records", (PyCFunction)pending_records, METH_FASTCALL,
+     "pending_records(records, start, tag, key, fallback, actions, /)\n--\n\n"
+     "Return the latest empty boundary and open records, or None."},
     {"unique_strings", (PyCFunction)unique_strings, METH_FASTCALL,
      "unique_strings(records, field, /)\n--\n\nCheck for distinct nonempty "
      "strings in one field of a list of dictionaries."},

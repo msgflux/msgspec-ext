@@ -418,6 +418,38 @@ This is a Python copy operation. It preserves non-finite floats and bytes
 and makes no guarantee about JSON encodability. Nested containers and
 subclasses return None without invoking custom copy hooks.
 
+### Tracking pending records
+
+The optional native `pending_records` helper scans a list of tagged dictionaries.
+It returns the length of the latest prefix with no open records and a dictionary
+of the remaining IDs mapped to their original rows.
+
+```python
+from msgspec_ext.json_guard import pending_records
+
+actions = {"begin": True, "finish": False}
+rows = [{"event": "begin", "key": "x"}, {"event": "finish", "id": "x"}]
+through, pending = pending_records(rows, 0, "event", "key", "id", actions)
+assert (through, pending) == (2, {})
+
+rows.append({"event": "begin", "key": "y"})
+through, pending = pending_records(rows, through, "event", "key", "id", actions)
+assert through == 2
+assert pending["y"] is rows[2]
+```
+
+Here `True` opens or replaces a record and `False` closes it. Unknown tags
+and unmatched closes are ignored. A missing, empty or `None` primary key
+uses the fallback field. Only nonempty string IDs participate. Replacing
+a record preserves insertion order, while reopening a closed ID puts it
+at the end.
+
+Resume only from a known empty boundary in an unchanged prefix. Restart
+at zero after edits. The helper checks the range of the offset and trusts
+the caller to establish this invariant. Supply an exact list, an integer
+offset, three exact string field names and a dict of string tags to booleans.
+Unsupported rows, keys or field types return `None` for a Python fallback.
+
 ### Finding strings by identity
 
 The optional native helper reports which target objects are present in a

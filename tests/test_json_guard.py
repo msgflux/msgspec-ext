@@ -1062,3 +1062,64 @@ def test_wide_vector_reports_original_surrogate_index(marker):
             next(blocks)
         assert exc.value.start == lane + 1
         assert list(blocks) == []
+
+
+def test_pending_records_preserve_order_identity_and_resume_boundary():
+    rules = {"begin": True, "end": False}
+
+    def scan(rows, start=0):
+        return guard.pending_records(rows, start, "tag", "key", "id", rules)
+
+    rows = [
+        {"tag": "end", "key": "absent"},
+        {"tag": "begin", "id": "星"},
+        {"tag": "end", "key": "", "id": "星"},
+        {"tag": "begin", "key": "a"},
+        {"tag": "begin", "key": "b"},
+        {"tag": "begin", "key": "a"},
+        {"tag": "note"},
+    ]
+    through, pending = scan(rows)
+    assert through == 3
+    assert list(pending) == ["a", "b"]
+    assert pending["a"] is rows[5]
+    assert pending["b"] is rows[4]
+    rows.extend([{"tag": "end", "key": "a"}, {"tag": "begin", "key": "a"}])
+    assert list(scan(rows, through)[1]) == ["b", "a"]
+    rows.extend([{"tag": "end", "key": key} for key in ("b", "a")])
+    assert scan(rows, through) == (len(rows), {})
+    assert scan(rows, len(rows)) == (len(rows), {})
+
+
+def test_pending_records_decline_without_running_hooks():
+    class Key(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            raise AssertionError
+
+        def __bool__(self):
+            raise AssertionError
+
+    class Row(dict):
+        def get(self, *_args):
+            raise AssertionError
+
+    for row in [
+        Row(),
+        {Key("tag"): "begin"},
+        {"key": Key("a")},
+        {"key": 0, "id": "a"},
+        {"key": "a", "tag": Key("begin")},
+    ]:
+        assert (
+            guard.pending_records([row], 0, "tag", "key", "id", {"begin": True}) is None
+        )
+
+
+def test_pending_records_reject_invalid_boundaries_and_rules():
+    for start in (-1, 1):
+        with pytest.raises(ValueError):
+            guard.pending_records([], start, "tag", "key", "id", {})
+    with pytest.raises(TypeError):
+        guard.pending_records([], 0, "tag", "key", "id", {"begin": 1})
