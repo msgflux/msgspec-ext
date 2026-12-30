@@ -1229,6 +1229,16 @@ def test_same_plain_tree_structure_order_and_identity():
     assert guard.same_plain_tree((1,), (1,)) is False
 
 
+@pytest.mark.parametrize("leaf", ["text", 1])
+def test_same_plain_tree_charges_repeated_dict_values_at_budget_boundary(leaf):
+    # Root + 255 * (one dict + 256 leaves) = 65,536 visited values.
+    row = {str(i): leaf for i in range(256)}
+    rows = [row] * 255
+    assert guard.same_plain_tree(rows, rows)
+    rows.append(leaf)
+    assert not guard.same_plain_tree(rows, rows)
+
+
 def test_same_plain_tree_bounds_shared_reference_traversal():
     shared = [1]
     for _ in range(23):
