@@ -49,13 +49,21 @@ static int capture_map(MapCapture *c, Py_ssize_t index, PyObject *data) {
   PyObject *record = PyTuple_GET_ITEM(c->records, index);
   if (!PyDict_CheckExact(record) || c->overhead >= c->remaining)
     goto discard;
+  // Size callbacks and concurrent writers can replace the field.
+#ifdef Py_GIL_DISABLED
+  PyObject *id = NULL;
+  if (PyDict_GetItemRef(record, c->field, &id) < 0)
+    return -1;
+#else
   PyObject *id = PyDict_GetItemWithError(record, c->field);
   if (!id && PyErr_Occurred())
     return -1;
-  if (!id || !PyUnicode_Check(id) || !PyUnicode_GET_LENGTH(id))
+  Py_XINCREF(id);
+#endif
+  if (!id || !PyUnicode_Check(id) || !PyUnicode_GET_LENGTH(id)) {
+    Py_XDECREF(id);
     goto discard;
-  // Size callbacks may mutate the original record.
-  Py_INCREF(id);
+  }
   c->remaining -= c->overhead;
   if (charge_size(c, data) < 0 || charge_size(c, id) < 0) {
     Py_DECREF(id);
@@ -183,10 +191,21 @@ static PyObject *capture_indexed_maps(PyObject *self, PyObject *const *args,
     return NULL;
   if (c.remaining < 0 || c.overhead < 0)
     return PyErr_Format(PyExc_ValueError, "negative budget or overhead");
+#ifdef Py_GIL_DISABLED
+  // sys attributes can be replaced concurrently. Own the callable on lookup.
+  PyObject *sys = PyImport_ImportModule("sys");
+  if (!sys)
+    return NULL;
+  c.size_of = PyObject_GetAttrString(sys, "getsizeof");
+  Py_DECREF(sys);
+  if (!c.size_of)
+    return NULL;
+#else
   c.size_of = PySys_GetObject("getsizeof");
   if (!c.size_of)
     return PyErr_Format(PyExc_RuntimeError, "sys.getsizeof unavailable");
   Py_INCREF(c.size_of);
+#endif
   PyObject *result = NULL;
   c.records = PySequence_Tuple(args[1]);
   if (!c.records)

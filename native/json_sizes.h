@@ -50,6 +50,7 @@ static inline void remember_text(SizeCache *cache, PyObject *text) {
      uint16_t. Larger texts beyond the table use ordinary sizing. */
   Py_ssize_t length = PyUnicode_GET_LENGTH(text);
   Py_ssize_t last = Py_MIN((length - 1) / SIZE_SLICE, SIZE_CACHE_SLOTS - 1);
+  Py_BEGIN_CRITICAL_SECTION(cache);
   for (Py_ssize_t i = 0; i <= last; i++) {
     SizeEntry *slot = size_slot(cache, text, i);
     if (!slot->text || PyUnicode_GET_LENGTH(slot->text) < length) {
@@ -58,4 +59,5 @@ static inline void remember_text(SizeCache *cache, PyObject *text) {
       slot->bytes = 0;
     }
   }
+  Py_END_CRITICAL_SECTION();
 }

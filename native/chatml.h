@@ -4,7 +4,7 @@
 
 typedef struct {
   TextParts text;
-  /* Borrowed only during the callback-free bytes walk. */
+  /* Retained across row boundaries until chat_finish. */
   PyObject *pending, *pending_id;
   int emitted, group, after_group, pending_phase;
 } ChatWriter;
@@ -50,8 +50,8 @@ static int chat_finish(ChatWriter *w) {
       return 0;
     w->emitted = 1;
   }
-  w->pending = NULL;
-  w->pending_id = NULL;
+  Py_CLEAR(w->pending);
+  Py_CLEAR(w->pending_id);
   w->pending_phase = 0;
   return 1;
 }
@@ -80,9 +80,9 @@ static int chat_message(ChatWriter *w, PyObject *role, PyObject *tool_call_id,
   if (!chat_finish(w))
     return 0;
   if (commentary) {
-    w->pending = content;
+    w->pending = Py_NewRef(content);
     w->pending_phase = phase;
-    w->pending_id = message_id;
+    w->pending_id = Py_XNewRef(message_id);
     return 1;
   }
   if (w->emitted && !PUT(","))
@@ -163,8 +163,8 @@ static inline PyObject *chat_project(PyObject *items, SizeCache *cache,
       goto decline;
     if (i >= PyList_GET_SIZE(items))
       goto decline;
-    PyObject *row = PyList_GET_ITEM(items, i);
-    if (!plain_keys(row))
+    OWNED PyObject *row = record_at(items, i);
+    if (!row || !plain_keys(row))
       goto decline;
     PyObject *tag = FIELD(TAG);
     if (!IS_TEXT(tag))
@@ -379,6 +379,8 @@ static PyObject *chatml_json_parts(PyObject *self, PyObject *const *args,
   ChatWriter writer = {.text = {.minimum = minimum}};
   PyObject *out = chat_project(args[0], cache == Py_None ? NULL : (SizeCache *)cache,
                                &writer, include_commentary, include_message_ids);
+  Py_XDECREF(writer.pending);
+  Py_XDECREF(writer.pending_id);
   Py_XDECREF(writer.text.block);
   return out;
 }
