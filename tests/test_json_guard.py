@@ -1229,6 +1229,13 @@ def test_same_plain_tree_structure_order_and_identity():
     assert guard.same_plain_tree((1,), (1,)) is False
 
 
+def test_same_plain_tree_bounds_shared_reference_traversal():
+    shared = [1]
+    for _ in range(23):
+        shared = [shared, shared]
+    assert guard.same_plain_tree(shared, shared) is False
+
+
 def test_json_tree_size_matches_msgspec_for_supported_values():
     values = [
         None,

@@ -455,8 +455,8 @@ static PyObject *copy_plain_tree(PyObject *self, PyObject *v) {
 /* Exact structural/identity comparison matching history_copy.same_history_copy.
    Leaves must be the same object; dicts keep insertion order and exact keys. */
 #define SAME_TREE_LIMIT 900
-static int same_plain_value(PyObject *a, PyObject *b, int depth) {
-  if (depth > SAME_TREE_LIMIT)
+static int same_plain_value(PyObject *a, PyObject *b, int depth, int *budget) {
+  if (depth > SAME_TREE_LIMIT || --*budget < 0)
     return 0;
   PyTypeObject *ta = Py_TYPE(a), *tb = Py_TYPE(b);
   if (ta != tb)
@@ -467,7 +467,7 @@ static int same_plain_value(PyObject *a, PyObject *b, int depth) {
       return 0;
     for (Py_ssize_t i = 0; i < n; i++)
       if (!same_plain_value(PyList_GET_ITEM(a, i), PyList_GET_ITEM(b, i),
-                            depth + 1))
+                            depth + 1, budget))
         return 0;
     return 1;
   }
@@ -486,7 +486,7 @@ static int same_plain_value(PyObject *a, PyObject *b, int depth) {
         return 0;
       if (va == vb && PyUnicode_CheckExact(va))
         continue;
-      if (!same_plain_value(va, vb, depth + 1))
+      if (!same_plain_value(va, vb, depth + 1, budget))
         return 0;
     }
     return 1;
@@ -498,7 +498,8 @@ static PyObject *same_plain_tree(PyObject *self, PyObject *const *args,
                                  Py_ssize_t argc) {
   if (argc != 2)
     return PyErr_Format(PyExc_TypeError, "expected source and copied");
-  return PyBool_FromLong(same_plain_value(args[0], args[1], 0));
+  int budget = WALK_BUDGET;
+  return PyBool_FromLong(same_plain_value(args[0], args[1], 0, &budget));
 }
 
 static PyObject *copy_flat(PyObject *self, PyObject *v) {
