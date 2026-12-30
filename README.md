@@ -467,7 +467,9 @@ in one native pass, sharing immutable leaves by identity and rejecting cycles,
 repeated mutable containers, subclasses and deep walks with `None`.
 `same_plain_tree(source, copied)` performs the matching exact comparison:
 leaf identity is preserved, dictionary insertion order is checked, and custom
-equality/copy hooks are never called.
+equality/copy hooks are never called. The comparison returns `False` if it
+visits more than 65,536 values, counting the root and every repeated value.
+Dictionary keys do not count toward this limit.
 
 ### Checking nested snapshots
 

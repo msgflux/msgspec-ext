@@ -520,8 +520,12 @@ static int same_plain_value(PyObject *a, PyObject *b, int depth, int *budget,
       if (!PyUnicode_CheckExact(ka) || !PyUnicode_CheckExact(kb) ||
           PyUnicode_Compare(ka, kb) != 0)
         return 0;
-      if (va == vb && PyUnicode_CheckExact(va))
+      if (va == vb && PyUnicode_CheckExact(va)) {
+        // Skipping recursion still consumes one visited value.
+        if (--*budget < 0)
+          return 0;
         continue;
+      }
       if (!same_plain_value(va, vb, depth + 1, budget, remaining))
         return 0;
     }
