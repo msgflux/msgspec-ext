@@ -34,6 +34,23 @@ class NativeWheel(BuildHookInterface):
             ],
             check=True,
         )
+        # SQLite supplies its own API table at load time. Do not link a
+        # second SQLite runtime into the application.
+        guard = Path(self.work.name) / "msgspec_guard.so"
+        subprocess.run(  # noqa: S603
+            [
+                "/usr/bin/gcc",
+                "-O3",
+                "-fPIC",
+                "-shared",
+                "-Wall",
+                "native/sqlite_guard.c",
+                "-o",
+                guard,
+            ],
+            check=True,
+        )
+        build_data["force_include"][str(guard)] = "msgspec_ext/msgspec_guard.so"
         build_data["pure_python"] = False
         build_data["infer_tag"] = True
         build_data["force_include"][str(output)] = "msgspec_ext/" + name

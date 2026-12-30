@@ -84,6 +84,12 @@ jobs:
 
       - name: Build package
         run: uv build
+      - name: Install SQLite extension headers
+        run: |
+          if [ ! -f /usr/include/sqlite3ext.h ]; then
+            sudo apt-get update
+            sudo apt-get install -y libsqlite3-dev
+          fi
       - name: Build and test native Linux wheels
         run: bash scripts/native-wheels.sh
 
