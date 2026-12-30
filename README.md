@@ -314,6 +314,34 @@ Use the normal decoder whenever the result is false. Valid records may
 fall back, including other encodings of the envelope
 and values deeper than 32 levels below the top-level map.
 
+### Checking MessagePack inside SQLite
+
+Native Linux wheels include a SQLite extension built with the SQLite
+development headers. On Python 3.12+ with connection-local extension
+controls, install it on a private connection before sharing the connection.
+
+```python
+import sqlite3
+import msgspec
+from msgspec_ext.sqlite_guard import install
+
+db = sqlite3.connect(":memory:")
+try:
+    data = msgspec.msgpack.encode([1, {"name": "job"}])
+    if install(db):
+        verified = db.execute("SELECT msgspec_map(?, 1)", (data,)).fetchone()[0]
+    else:
+        verified = False
+finally:
+    db.close()
+```
+
+The SQL function checks the same subset as `msgpack_map` directly on a
+borrowed BLOB. A zero result requires normal decoding. SQL views and triggers
+cannot invoke it. Installation restores the previous loading setting and
+returns false when the bundled library or connection support is unavailable.
+The universal wheel keeps the Python installer without the native library.
+
 ### Validating indexed MessagePack rows
 
 For a bounded batch such as a database cursor, the optional native helper

@@ -10,6 +10,6 @@ for version in 3.11 3.12 3.13 3.14; do
     uv venv --python "$version" "$out/env"
     uv pip install --python "$out/env/bin/python" "$out"/repaired/*.whl pytest
     "$out/env/bin/python" -c 'from msgspec_ext.json_guard import eligible; assert eligible({}, 1, 0)'
-    "$out/env/bin/python" -m pytest -q -c /dev/null tests/test_json_guard.py
+    "$out/env/bin/python" -m pytest -q -c /dev/null tests/test_json_guard.py tests/test_sqlite_guard.py
     cp "$out"/repaired/*.whl dist/
 done
