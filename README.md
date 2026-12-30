@@ -418,6 +418,26 @@ This is a Python copy operation. It preserves non-finite floats and bytes
 and makes no guarantee about JSON encodability. Nested containers and
 subclasses return None without invoking custom copy hooks.
 
+### Checking nested snapshots
+
+The optional native `is_plain_tree` checks exact lists and dictionaries with
+exact string keys and the same immutable leaves as `copy_flat`. It rejects
+cycles, shared containers and custom types without calling user hooks.
+
+```python
+from msgspec_ext.json_guard import is_plain_tree
+
+child = ["value"]
+assert is_plain_tree([child, child]) is False
+assert is_plain_tree([child, child.copy()]) is True
+```
+
+Only a result of `True` proves that copying each occurrence independently
+preserves mutable object identity relationships. The proof applies until
+the input changes. The result is `None` if the walk exceeds 64 container
+levels or 65,536 values (including the root), or scratch allocation fails.
+Use an alias-preserving fallback in that case.
+
 ### Tracking pending records
 
 The optional native `pending_records` helper scans a list of tagged dictionaries.

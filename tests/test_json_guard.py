@@ -1123,3 +1123,42 @@ def test_pending_records_reject_invalid_boundaries_and_rules():
             guard.pending_records([], start, "tag", "key", "id", {})
     with pytest.raises(TypeError):
         guard.pending_records([], 0, "tag", "key", "id", {"begin": 1})
+
+
+def test_plain_tree_leaf_types_and_aliases():
+    leaf = b"shared"
+    assert (
+        guard.is_plain_tree(
+            [{"a": [leaf, None, True, 1 << 200, float("nan"), float("inf")]}, leaf]
+        )
+        is True
+    )
+    rows = [{"nested": [i]} for i in range(2048)]
+    assert guard.is_plain_tree(rows) is True
+    rows[-1]["nested"] = rows[0]["nested"]
+    assert guard.is_plain_tree(rows) is False
+    loop = []
+    loop.append({"self": loop})
+    assert guard.is_plain_tree(loop) is False
+
+
+def test_plain_tree_declines_custom_types_without_hooks():
+    class Custom(list):
+        def __iter__(self):
+            raise AssertionError
+
+    class Key(str):
+        pass
+
+    for value in (Custom(), {Key("key"): 1}, {1: 2}, (), bytearray(), object()):
+        assert guard.is_plain_tree([value]) is False
+
+
+def test_plain_tree_limits_are_inconclusive():
+    value = None
+    for _ in range(64):
+        value = [value]
+    assert guard.is_plain_tree(value) is True
+    assert guard.is_plain_tree([value]) is None
+    assert guard.is_plain_tree([None] * 65535) is True
+    assert guard.is_plain_tree([None] * 65536) is None
