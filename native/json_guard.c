@@ -255,6 +255,86 @@ static inline int immutable_leaf(PyObject *x) {
   return PyUnicode_CheckExact(x) || x == Py_None || PyBool_Check(x) ||
          PyLong_CheckExact(x) || PyFloat_CheckExact(x) || PyBytes_CheckExact(x);
 }
+/* Track all mutable objects, including completed sibling branches. The
+   argument keeps them alive and the walk never calls Python or releases
+   the GIL. Only the pointer table grows, capped by WALK_BUDGET. */
+#define INLINE_SLOTS 32
+typedef struct {
+  PyObject **slots;
+  size_t capacity, used;
+  int budget;
+} TreeGuard;
+
+static size_t tree_slot(PyObject **slots, size_t capacity, PyObject *v) {
+  uintptr_t key = (uintptr_t)v >> 3;
+  size_t mask = capacity - 1;
+  size_t i = (key ^ (key >> 11) ^ (key >> 23)) & mask;
+  while (slots[i] && slots[i] != v)
+    i = (i + 1) & mask;
+  return i;
+}
+
+/* 1 verified, 0 invalid, -1 inconclusive. */
+static int tree_walk(TreeGuard *s, PyObject *v, int depth) {
+  if (--s->budget < 0)
+    return -1;
+  if (immutable_leaf(v))
+    return 1;
+  if (!PyList_CheckExact(v) && !PyDict_CheckExact(v))
+    return 0;
+  if (depth == LIMIT)
+    return -1;
+  if (s->used == s->capacity / 2) {
+    size_t capacity = s->capacity * 2;
+    PyObject **slots = PyMem_Calloc(capacity, sizeof(*slots));
+    if (!slots)
+      return -1;
+    for (size_t i = 0; i < s->capacity; i++) {
+      PyObject *entry = s->slots[i];
+      if (entry)
+        slots[tree_slot(slots, capacity, entry)] = entry;
+    }
+    if (s->capacity != INLINE_SLOTS)
+      PyMem_Free(s->slots);
+    s->slots = slots;
+    s->capacity = capacity;
+  }
+  size_t pos = tree_slot(s->slots, s->capacity, v);
+  if (s->slots[pos])
+    return 0;
+  s->slots[pos] = v;
+  s->used++;
+  if (PyList_CheckExact(v)) {
+    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(v); i++) {
+      int result = tree_walk(s, PyList_GET_ITEM(v, i), depth + 1);
+      if (result != 1)
+        return result;
+    }
+  } else {
+    PyObject *key, *child;
+    Py_ssize_t offset = 0;
+    while (PyDict_Next(v, &offset, &key, &child)) {
+      if (!PyUnicode_CheckExact(key))
+        return 0;
+      int result = tree_walk(s, child, depth + 1);
+      if (result != 1)
+        return result;
+    }
+  }
+  return 1;
+}
+
+static PyObject *is_plain_tree(PyObject *self, PyObject *v) {
+  PyObject *slots[INLINE_SLOTS] = {0};
+  TreeGuard guard = {slots, INLINE_SLOTS, 0, WALK_BUDGET};
+  int result = tree_walk(&guard, v, 0);
+  if (guard.capacity != INLINE_SLOTS)
+    PyMem_Free(guard.slots);
+  if (result < 0)
+    Py_RETURN_NONE;
+  return PyBool_FromLong(result);
+}
+
 static PyObject *copy_flat(PyObject *self, PyObject *v) {
   if (PyDict_CheckExact(v)) {
     PyObject *key, *value;
@@ -1297,6 +1377,8 @@ static PyMethodDef methods[] = {
     {"msgpack_map", (PyCFunction)msgpack_map, METH_FASTCALL,
      "msgpack_map(data, tag, /)\n--\n\nCheck a compact tagged MessagePack map "
      "of JSON values."},
+    {"is_plain_tree", is_plain_tree, METH_O,
+     "is_plain_tree(value, /)\n--\n\nCheck for an alias-free builtin tree, or return None when inconclusive."},
     {"copy_flat", copy_flat, METH_O,
      "copy_flat(value, /)\n--\n\nCopy a flat native dict or list of immutable "
      "leaves, or return None."},
