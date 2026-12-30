@@ -120,6 +120,15 @@ This escapes the selected text, including both literal quote characters.
 For streaming, put one pair of JSON quotes around the entire sequence of
 fragments. Bound each range since a control character may need six bytes.
 
+### Counting encoded JSON without allocating bytes
+
+`json_tree_size(value)` returns the compact UTF-8 JSON byte length of a plain
+tree without allocating the encoded body. It supports exact dictionaries with
+string keys, lists, strings, booleans, `None` and signed 64-bit integers.
+Floats, bytes, tuples, non-string keys, larger integers, surrogates and
+unsupported objects return `None` so callers keep the normal encoder path.
+The walk is bounded to 64 container levels and 1,048,576 values.
+
 ### Snapshotting text records for JSON streaming
 
 The optional native helper `json_text_parts(value, minimum, depth)` snapshots
@@ -446,6 +455,13 @@ This is a Python copy operation. It preserves non-finite floats and bytes
 and makes no guarantee about JSON encodability. Nested containers and
 subclasses return None without invoking custom copy hooks.
 
+For a full nested history tree, `copy_plain_tree(value)` validates and copies
+in one native pass, sharing immutable leaves by identity and rejecting cycles,
+repeated mutable containers, subclasses and deep walks with `None`.
+`same_plain_tree(source, copied)` performs the matching exact comparison:
+leaf identity is preserved, dictionary insertion order is checked, and custom
+equality/copy hooks are never called.
+
 ### Checking nested snapshots
 
 The optional native `is_plain_tree` checks exact lists and dictionaries with
@@ -553,9 +569,11 @@ Do not mutate the input during projection.
 
 ### Projecting plain tool conversations to ChatML
 
-Use the optional native helper only for a ChatML request that omits reasoning,
-phase labels and message IDs. It skips turn, reasoning and model configuration
-records. Applications that replay reasoning should use their normal converter.
+Use the optional native helper for plain ChatML requests. By default it omits
+reasoning, phase labels and message IDs; pass `include_commentary=True` and/or
+`include_message_ids=True` for observer snapshots. It skips turn, reasoning
+and model configuration records. Applications that replay reasoning should
+use their normal converter.
 
 ```python
 from msgspec_ext.json_guard import project_chatml
@@ -571,7 +589,10 @@ assert messages[1]["role"] == "tool"
 ```
 
 This folds assistant commentary into the following tool call and emits a
-tool response. Consecutive calls share an assistant message. Each output
+tool response. With `include_commentary=True`, assistant commentary rows emit
+`"phase":"commentary"`; with `include_message_ids=True`, assistant messages
+emit `"message_id"` from their `item_id` (omitted when absent, empty or
+`None`). Consecutive calls share an assistant message. Each output
 container is fresh. Only the projected string fields are shared.
 Pass an exact list of plain dictionaries with exact string keys. Do not
 mutate records during projection. The helper projects selected fields only.
@@ -596,9 +617,11 @@ if parts is not None:
 Bytes contain JSON syntax and inline values. Strings at least `minimum`
 characters long are shared and still require JSON quoting. Pass a threshold
 from 13 through 10922 so fixed keys stay inline. An optional third argument
-accepts the same size cache as `project_chatml`. The helper declines inputs
-over 65536 records and unsupported projections with `None`. Use the regular
-converter on fallback. Part boundaries can differ from `json_text_parts`.
+accepts the same size cache as `project_chatml`; optional fourth and fifth
+boolean arguments enable the same commentary and message-ID flags. The helper
+declines inputs over 65536 records and unsupported projections with `None`.
+Use the regular converter on fallback. Part boundaries can differ from
+`json_text_parts`.
 
 ### Reusing JSON sizes across tool calls
 

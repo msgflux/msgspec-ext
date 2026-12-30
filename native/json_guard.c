@@ -274,16 +274,8 @@ static size_t tree_slot(PyObject **slots, size_t capacity, PyObject *v) {
   return i;
 }
 
-/* 1 verified, 0 invalid, -1 inconclusive. */
-static int tree_walk(TreeGuard *s, PyObject *v, int depth) {
-  if (--s->budget < 0)
-    return -1;
-  if (immutable_leaf(v))
-    return 1;
-  if (!PyList_CheckExact(v) && !PyDict_CheckExact(v))
-    return 0;
-  if (depth == LIMIT)
-    return -1;
+/* 1 inserted, 0 duplicate, -1 inconclusive. */
+static int tree_guard_insert(TreeGuard *s, PyObject *v) {
   if (s->used == s->capacity / 2) {
     size_t capacity = s->capacity * 2;
     PyObject **slots = PyMem_Calloc(capacity, sizeof(*slots));
@@ -304,6 +296,22 @@ static int tree_walk(TreeGuard *s, PyObject *v, int depth) {
     return 0;
   s->slots[pos] = v;
   s->used++;
+  return 1;
+}
+
+/* 1 verified, 0 invalid, -1 inconclusive. */
+static int tree_walk(TreeGuard *s, PyObject *v, int depth) {
+  if (--s->budget < 0)
+    return -1;
+  if (immutable_leaf(v))
+    return 1;
+  if (!PyList_CheckExact(v) && !PyDict_CheckExact(v))
+    return 0;
+  if (depth == LIMIT)
+    return -1;
+  int inserted = tree_guard_insert(s, v);
+  if (inserted <= 0)
+    return inserted;
   if (PyList_CheckExact(v)) {
     for (Py_ssize_t i = 0; i < PyList_GET_SIZE(v); i++) {
       int result = tree_walk(s, PyList_GET_ITEM(v, i), depth + 1);
@@ -333,6 +341,164 @@ static PyObject *is_plain_tree(PyObject *self, PyObject *v) {
   if (result < 0)
     Py_RETURN_NONE;
   return PyBool_FromLong(result);
+}
+
+/* Copy an alias-free exact builtin tree in one traversal. The tree guard
+   rejects repeated mutable containers and cycles; immutable leaves are shared
+   by identity. Returns None for unsupported or inconclusive input. */
+static int copy_plain_value(PyObject *v, TreeGuard *g, int depth, PyObject **out) {
+  if (--g->budget < 0)
+    return 0;
+  if (immutable_leaf(v)) {
+    *out = Py_NewRef(v);
+    return 1;
+  }
+  if ((!PyList_CheckExact(v) && !PyDict_CheckExact(v)) || depth == LIMIT)
+    return 0;
+  int inserted = tree_guard_insert(g, v);
+  if (inserted != 1)
+    return inserted < 0 ? -1 : 0;
+  if (PyList_CheckExact(v)) {
+    Py_ssize_t n = PyList_GET_SIZE(v);
+    PyObject *copy = PyList_New(n);
+    if (!copy)
+      return -1;
+    for (Py_ssize_t i = 0; i < n; i++) {
+      if (i >= PyList_GET_SIZE(v)) {
+        Py_DECREF(copy);
+        return 0;
+      }
+      PyObject *child = PyList_GET_ITEM(v, i);
+      Py_INCREF(child);
+      PyObject *child_copy = NULL;
+      int result = copy_plain_value(child, g, depth + 1, &child_copy);
+      Py_DECREF(child);
+      if (result != 1) {
+        Py_XDECREF(child_copy);
+        Py_DECREF(copy);
+        return result;
+      }
+      if (i >= PyList_GET_SIZE(v) || PyList_GET_ITEM(v, i) != child) {
+        Py_DECREF(child_copy);
+        Py_DECREF(copy);
+        return 0;
+      }
+      PyList_SET_ITEM(copy, i, child_copy);
+    }
+    if (PyList_GET_SIZE(v) != n) {
+      Py_DECREF(copy);
+      return 0;
+    }
+    *out = copy;
+    return 1;
+  }
+  Py_ssize_t n = PyDict_GET_SIZE(v);
+  PyObject *copy = PyDict_New();
+  if (!copy)
+    return -1;
+  PyObject *key, *value;
+  Py_ssize_t pos = 0, count = 0;
+  while (count < n && PyDict_Next(v, &pos, &key, &value)) {
+    count++;
+    if (!PyUnicode_CheckExact(key)) {
+      Py_DECREF(copy);
+      return 0;
+    }
+    Py_INCREF(key);
+    Py_INCREF(value);
+    PyObject *value_copy = NULL;
+    int result = copy_plain_value(value, g, depth + 1, &value_copy);
+    if (result != 1) {
+      Py_DECREF(key);
+      Py_DECREF(value);
+      Py_XDECREF(value_copy);
+      Py_DECREF(copy);
+      return result;
+    }
+    int set = PyDict_SetItem(copy, key, value_copy);
+    Py_DECREF(key);
+    Py_DECREF(value);
+    Py_DECREF(value_copy);
+    if (set < 0) {
+      Py_DECREF(copy);
+      return -1;
+    }
+  }
+  if (count != n || PyDict_GET_SIZE(v) != n) {
+    Py_DECREF(copy);
+    return 0;
+  }
+  *out = copy;
+  return 1;
+}
+
+static PyObject *copy_plain_tree(PyObject *self, PyObject *v) {
+  PyObject *slots[INLINE_SLOTS] = {0};
+  TreeGuard guard = {slots, INLINE_SLOTS, 0, WALK_BUDGET};
+  Py_INCREF(v);
+  PyObject *result = NULL;
+  int status = copy_plain_value(v, &guard, 0, &result);
+  Py_DECREF(v);
+  if (guard.capacity != INLINE_SLOTS)
+    PyMem_Free(guard.slots);
+  if (status < 0) {
+    Py_XDECREF(result);
+    return NULL;
+  }
+  if (status == 0) {
+    Py_XDECREF(result);
+    Py_RETURN_NONE;
+  }
+  return result;
+}
+
+/* Exact structural/identity comparison matching history_copy.same_history_copy.
+   Leaves must be the same object; dicts keep insertion order and exact keys. */
+#define SAME_TREE_LIMIT 900
+static int same_plain_value(PyObject *a, PyObject *b, int depth) {
+  if (depth > SAME_TREE_LIMIT)
+    return 0;
+  PyTypeObject *ta = Py_TYPE(a), *tb = Py_TYPE(b);
+  if (ta != tb)
+    return 0;
+  if (ta == &PyList_Type) {
+    Py_ssize_t n = PyList_GET_SIZE(a);
+    if (n != PyList_GET_SIZE(b))
+      return 0;
+    for (Py_ssize_t i = 0; i < n; i++)
+      if (!same_plain_value(PyList_GET_ITEM(a, i), PyList_GET_ITEM(b, i),
+                            depth + 1))
+        return 0;
+    return 1;
+  }
+  if (ta == &PyDict_Type) {
+    Py_ssize_t n = PyDict_GET_SIZE(a);
+    if (n != PyDict_GET_SIZE(b))
+      return 0;
+    PyObject *ka, *va, *kb, *vb;
+    Py_ssize_t posa = 0, posb = 0;
+    for (Py_ssize_t i = 0; i < n; i++) {
+      if (!PyDict_Next(a, &posa, &ka, &va) ||
+          !PyDict_Next(b, &posb, &kb, &vb))
+        return 0;
+      if (!PyUnicode_CheckExact(ka) || !PyUnicode_CheckExact(kb) ||
+          PyUnicode_Compare(ka, kb) != 0)
+        return 0;
+      if (va == vb && PyUnicode_CheckExact(va))
+        continue;
+      if (!same_plain_value(va, vb, depth + 1))
+        return 0;
+    }
+    return 1;
+  }
+  return a == b && immutable_leaf(a);
+}
+
+static PyObject *same_plain_tree(PyObject *self, PyObject *const *args,
+                                 Py_ssize_t argc) {
+  if (argc != 2)
+    return PyErr_Format(PyExc_TypeError, "expected source and copied");
+  return PyBool_FromLong(same_plain_value(args[0], args[1], 0));
 }
 
 static PyObject *copy_flat(PyObject *self, PyObject *v) {
@@ -642,6 +808,114 @@ static PyObject *json_string_size(PyObject *self, PyObject *const *args,
 
 #include "json_sizes.h"
 
+#define SIZE_TREE_BUDGET (1 << 20)
+static int add_json_size(Py_ssize_t *total, Py_ssize_t add) {
+  if (add > PY_SSIZE_T_MAX - *total) {
+    PyErr_SetString(PyExc_OverflowError, "JSON size exceeds platform limit");
+    return 0;
+  }
+  *total += add;
+  return 1;
+}
+
+static Py_ssize_t decimal_length(long long value) {
+  unsigned long long magnitude =
+      value < 0 ? (unsigned long long)(-(value + 1)) + 1 : (unsigned long long)value;
+  Py_ssize_t digits = 1;
+  while (magnitude >= 10) {
+    magnitude /= 10;
+    digits++;
+  }
+  return digits + (value < 0);
+}
+
+/* 1 sized, 0 decline, -1 error. Aliases are valid JSON values repeated, but
+   cycles and excessive depth/budget decline without running Python hooks. */
+static int tree_size_walk(PyObject *v, PyObject **path, int depth, int *budget,
+                          Py_ssize_t *total) {
+  if (--*budget < 0)
+    return 0;
+  if (PyUnicode_CheckExact(v)) {
+    Py_ssize_t escaped = escaped_size(v, 0, PyUnicode_GET_LENGTH(v));
+    if (escaped < 0 || escaped > PY_SSIZE_T_MAX - 2)
+      return 0;
+    return add_json_size(total, escaped + 2) ? 1 : -1;
+  }
+  if (v == Py_None)
+    return add_json_size(total, 4) ? 1 : -1;
+  if (PyBool_Check(v))
+    return add_json_size(total, v == Py_True ? 4 : 5) ? 1 : -1;
+  if (PyLong_CheckExact(v)) {
+    int overflow = 0;
+    long long value = PyLong_AsLongLongAndOverflow(v, &overflow);
+    if (overflow) {
+      PyErr_Clear();
+      return 0;
+    }
+    if (value == -1 && PyErr_Occurred())
+      return -1;
+    return add_json_size(total, decimal_length(value)) ? 1 : -1;
+  }
+  /* Floats use msgspec's Ryu spelling; bytes base64; tuples arrays; subclasses
+     have conversion hooks. All decline for the caller's existing fallback. */
+  if (PyFloat_CheckExact(v) ||
+      (!PyList_CheckExact(v) && !PyDict_CheckExact(v)))
+    return 0;
+  if (depth == LIMIT)
+    return 0;
+  for (int i = 0; i < depth; i++)
+    if (path[i] == v)
+      return 0;
+  path[depth] = v;
+  if (PyList_CheckExact(v)) {
+    if (!add_json_size(total, 2))
+      return -1;
+    Py_ssize_t n = PyList_GET_SIZE(v);
+    for (Py_ssize_t i = 0; i < n; i++) {
+      if (i && !add_json_size(total, 1))
+        return -1;
+      int result = tree_size_walk(PyList_GET_ITEM(v, i), path, depth + 1,
+                                  budget, total);
+      if (result != 1)
+        return result;
+    }
+    return 1;
+  }
+  if (!add_json_size(total, 2))
+    return -1;
+  PyObject *key, *child;
+  Py_ssize_t pos = 0;
+  Py_ssize_t first = 1;
+  while (PyDict_Next(v, &pos, &key, &child)) {
+    if (!PyUnicode_CheckExact(key))
+      return 0;
+    if (!first && !add_json_size(total, 1))
+      return -1;
+    first = 0;
+    Py_ssize_t escaped = escaped_size(key, 0, PyUnicode_GET_LENGTH(key));
+    if (escaped < 0 || escaped > PY_SSIZE_T_MAX - 3)
+      return 0;
+    if (!add_json_size(total, escaped + 3)) /* quoted key plus colon */
+      return -1;
+    int result = tree_size_walk(child, path, depth + 1, budget, total);
+    if (result != 1)
+      return result;
+  }
+  return 1;
+}
+
+static PyObject *json_tree_size(PyObject *self, PyObject *value) {
+  PyObject *path[LIMIT];
+  int budget = SIZE_TREE_BUDGET;
+  Py_ssize_t total = 0;
+  int result = tree_size_walk(value, path, 0, &budget, &total);
+  if (result < 0)
+    return NULL;
+  if (result == 0)
+    Py_RETURN_NONE;
+  return PyLong_FromSsize_t(total);
+}
+
 static PyObject *json_size_step(PyObject *self, PyObject *const *args,
                                 Py_ssize_t argc) {
   SizeCache *cache = NULL;
@@ -852,15 +1126,94 @@ static inline Py_ssize_t wide_run(const void *data, int kind, Py_ssize_t length,
                                    Py_ssize_t *offset, char *out, Py_ssize_t room) {
   Py_ssize_t i = *offset, used = 0;
   while (length - i >= 16 && room - used >= ASCII_STEP_ROOM) {
-    int skip = copy_literals(narrow16(data, kind, i), out + used);
+    if (kind == PyUnicode_1BYTE_KIND) {
+      const Py_UCS1 *src = (const Py_UCS1 *)data + i;
+      __m128i v = _mm_loadu_si128((const __m128i *)src);
+      unsigned non_ascii = (unsigned)_mm_movemask_epi8(v);
+      unsigned ascii_special =
+          (unsigned)_mm_movemask_epi8(special_bytes(v)) & ~non_ascii & 0xffff;
+      if (!non_ascii && !ascii_special) {
+        _mm_storeu_si128((__m128i *)(out + used), v);
+        i += 16;
+        used += 16;
+        continue;
+      }
+      /* A full Latin-1 lane block maps to two UTF-8 bytes per code point. */
+      if (non_ascii == 0xffff && !ascii_special && room - used >= 32) {
+        const __m128i zero = _mm_setzero_si128();
+        __m128i lo = _mm_unpacklo_epi8(v, zero);
+        __m128i hi = _mm_unpackhi_epi8(v, zero);
+        const __m128i cont_mask = _mm_set1_epi16(0x003f);
+        const __m128i lead_base = _mm_set1_epi16(0x00c0);
+        const __m128i cont_base = _mm_set1_epi16(0x0080);
+        __m128i lo_lead = _mm_or_si128(_mm_srli_epi16(lo, 6), lead_base);
+        __m128i lo_cont =
+            _mm_or_si128(_mm_and_si128(lo, cont_mask), cont_base);
+        __m128i hi_lead = _mm_or_si128(_mm_srli_epi16(hi, 6), lead_base);
+        __m128i hi_cont =
+            _mm_or_si128(_mm_and_si128(hi, cont_mask), cont_base);
+        _mm_storeu_si128((__m128i *)(out + used),
+                         _mm_or_si128(lo_lead, _mm_slli_epi16(lo_cont, 8)));
+        _mm_storeu_si128((__m128i *)(out + used + 16),
+                         _mm_or_si128(hi_lead, _mm_slli_epi16(hi_cont, 8)));
+        i += 16;
+        used += 32;
+        continue;
+      }
+      if (room - used >= 16 * 6) {
+        for (int k = 0; k < 16; k++) {
+          Py_UCS4 c = src[k];
+          if (c < 128 && !escape_extra[c])
+            out[used++] = (char)c;
+          else
+            used += write_scalar(out + used, c);
+        }
+        i += 16;
+        continue;
+      }
+      int skip = copy_literals(narrow16(data, kind, i), out + used);
+      if (skip == 16) {
+        i += 16;
+        used += 16;
+        continue;
+      }
+      i += skip;
+      used += skip;
+      Py_UCS4 c = PyUnicode_READ(kind, data, i);
+      used += c < 128 ? write_escape(out + used, (unsigned char)c)
+                      : write_scalar(out + used, c);
+      i++;
+      continue;
+    }
+    __m128i v = narrow16(data, kind, i);
+    int skip = copy_literals(v, out + used);
+    if (skip == 16) {
+      i += 16;
+      used += 16;
+      continue;
+    }
+    /* Wide strings can saturate during narrowing; encode a bounded block
+       scalar-wise while only loading each vector once. */
+    if (room - used >= 16 * 6) {
+      int processed = 0;
+      for (; processed < 16; processed++) {
+        Py_UCS4 c = PyUnicode_READ(kind, data, i + processed);
+        if (c >= 0xd800 && c <= 0xdfff)
+          break;
+        used += write_scalar(out + used, c);
+      }
+      i += processed;
+      if (processed < 16) {
+        *offset = i;
+        return used;
+      }
+      continue;
+    }
     i += skip;
     used += skip;
-    if (skip == 16)
-      continue;
     Py_UCS4 c = PyUnicode_READ(kind, data, i);
     if (c >= 0xd800 && c <= 0xdfff)
       break;
-    /* An ASCII lane stopped by special_bytes always requires escaping. */
     used += c < 128 ? write_escape(out + used, (unsigned char)c)
                     : write_scalar(out + used, c);
     i++;
@@ -1331,11 +1684,11 @@ static PyObject *json_text_parts(PyObject *self, PyObject *const *args,
 
 static PyMethodDef methods[] = {
     {"chatml_json_parts", (PyCFunction)chatml_json_parts, METH_FASTCALL,
-     "chatml_json_parts(records, minimum, cache=None, /)\n--\n\nProject plain ChatML directly into JSON bytes and shared strings."},
+     "chatml_json_parts(records, minimum, cache=None, include_commentary=False, include_message_ids=False, /)\n--\n\nProject plain ChatML directly into JSON bytes and shared strings."},
     {"json_size_cache", json_size_cache, METH_NOARGS,
      "json_size_cache()\n--\n\nCreate an empty bounded JSON size cache."},
     {"project_chatml", (PyCFunction)project_chatml, METH_FASTCALL,
-     "project_chatml(records, cache=None, /)\n--\n\nProject plain ChatML without reasoning, or return None."},
+     "project_chatml(records, cache=None, include_commentary=False, include_message_ids=False, /)\n--\n\nProject plain ChatML without reasoning, or return None."},
     {"project_map_prefix", (PyCFunction)project_map_prefix, METH_FASTCALL,
      "project_map_prefix(records, tag, rules, /)\n--\n\nProject a prefix of tagged string maps and return (consumed, rows)."},
     {"json_text_parts", (PyCFunction)json_text_parts, METH_FASTCALL,
@@ -1348,6 +1701,9 @@ static PyMethodDef methods[] = {
     {"escape_ascii", (PyCFunction)escape_ascii, METH_FASTCALL,
      "escape_ascii(text, start, stop, /)\n--\n\nEscape an ASCII range as "
      "JSON bytes without quotes, or return None for non-ASCII."},
+    {"json_tree_size", json_tree_size, METH_O,
+     "json_tree_size(value, /)\n--\n\nReturn the compact JSON byte length of "
+     "a plain tree, or None when unsupported."},
     {"json_size_step", (PyCFunction)json_size_step, METH_FASTCALL,
      "json_size_step(parts, index, offset, budget, cache=None, /)\n--\n\nReturn the next cursor "
      "and byte count, or None for invalid Unicode."},
@@ -1379,6 +1735,11 @@ static PyMethodDef methods[] = {
      "of JSON values."},
     {"is_plain_tree", is_plain_tree, METH_O,
      "is_plain_tree(value, /)\n--\n\nCheck for an alias-free builtin tree, or return None when inconclusive."},
+    {"copy_plain_tree", copy_plain_tree, METH_O,
+     "copy_plain_tree(value, /)\n--\n\nCopy an alias-free exact builtin tree, or return None."},
+    {"same_plain_tree", (PyCFunction)same_plain_tree, METH_FASTCALL,
+     "same_plain_tree(source, copied, /)\n--\n\nCompare exact history trees by "
+     "structure, insertion order and leaf identity."},
     {"copy_flat", copy_flat, METH_O,
      "copy_flat(value, /)\n--\n\nCopy a flat native dict or list of immutable "
      "leaves, or return None."},
