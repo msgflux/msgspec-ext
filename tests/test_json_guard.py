@@ -1162,3 +1162,268 @@ def test_plain_tree_limits_are_inconclusive():
     assert guard.is_plain_tree([value]) is None
     assert guard.is_plain_tree([None] * 65535) is True
     assert guard.is_plain_tree([None] * 65536) is None
+
+
+def test_copy_plain_tree_copies_containers_and_shares_leaves():
+    leaf_string = "shared text"
+    leaf_bytes = b"bytes"
+    leaf_int = 1 << 200
+    source = {
+        "text": leaf_string,
+        "nested": [leaf_bytes, leaf_int, None, True, float("nan")],
+        "map": {"a": [1, 2]},
+    }
+    copied = guard.copy_plain_tree(source)
+    assert copied == source
+    assert copied is not source
+    assert copied["text"] is leaf_string
+    assert copied["nested"] is not source["nested"]
+    assert copied["nested"][0] is leaf_bytes
+    assert copied["nested"][1] is leaf_int
+    assert copied["map"] is not source["map"]
+    assert copied["map"]["a"] is not source["map"]["a"]
+    copied["nested"].append("new")
+    copied["map"]["a"].append(3)
+    assert len(source["nested"]) == 5
+    assert source["map"]["a"] == [1, 2]
+    assert guard.copy_plain_tree(leaf_string) is leaf_string
+
+
+def test_copy_plain_tree_declines_aliases_hooks_and_limits():
+    class Custom(list):
+        def __iter__(self):
+            raise AssertionError
+
+    class Key(str):
+        pass
+
+    child = [1]
+    assert guard.copy_plain_tree([child, child]) is None
+    loop = []
+    loop.append(loop)
+    assert guard.copy_plain_tree(loop) is None
+    assert guard.copy_plain_tree({"k": Custom()}) is None
+    assert guard.copy_plain_tree({Key("k"): 1}) is None
+    assert guard.copy_plain_tree({1: 2}) is None
+    assert guard.copy_plain_tree((1, 2)) is None
+    deep = None
+    for _ in range(65):
+        deep = [deep]
+    assert guard.copy_plain_tree(deep) is None
+
+
+def test_same_plain_tree_structure_order_and_identity():
+    source = {"a": [1, "x", {"b": None}], "c": [2, 3]}
+    copied = guard.copy_plain_tree(source)
+    assert guard.same_plain_tree(source, copied) is True
+    assert guard.same_plain_tree(source, {**source, "c": source["c"]}) is True
+    assert guard.same_plain_tree({"a": 1, "b": 2}, {"b": 2, "a": 1}) is False
+    assert guard.same_plain_tree([1], [True]) is False
+    assert guard.same_plain_tree([10**20], [int("100000000000000000000")]) is False
+    assert guard.same_plain_tree(["same"], ["same"]) is True  # interned literal
+    text = "".join(["not", "interned"])
+    other = "".join(["not", "interned"])
+    if text is not other:
+        assert guard.same_plain_tree([text], [other]) is False
+    assert guard.same_plain_tree([child := [1]], [child]) is True
+    assert guard.same_plain_tree((1,), (1,)) is False
+
+
+def test_same_plain_tree_bounds_shared_reference_traversal():
+    shared = [1]
+    for _ in range(23):
+        shared = [shared, shared]
+    assert guard.same_plain_tree(shared, shared) is False
+
+
+def test_json_tree_size_matches_msgspec_for_supported_values():
+    values = [
+        None,
+        True,
+        False,
+        0,
+        -1,
+        1 << 62,
+        -(1 << 63),
+        (1 << 63) - 1,
+        "",
+        "ascii",
+        'quote" slash\\ newline\n tab\t nul\x00',
+        "unicode: olá 世界 🌍",
+        [1, "a", None, True, {"k": "v"}],
+        {"a": [1, 2], "世界": {'quote"': ["\n", -5]}},
+        {"": [], "nested": {"x": [[]]}},
+    ]
+    for value in values:
+        expected = len(msgspec.json.encode(value))
+        assert guard.json_tree_size(value) == expected, value
+    shared = ["shared"]
+    assert guard.json_tree_size([shared, shared]) == len(
+        msgspec.json.encode([shared, shared])
+    )
+
+
+def test_json_tree_size_declines_unsupported_values_and_cycles():
+    class Custom(list):
+        pass
+
+    cycle = []
+    cycle.append(cycle)
+    deep = None
+    for _ in range(64):
+        deep = [deep]
+    for value in [
+        1.5,
+        float("nan"),
+        b"bytes",
+        (1, 2),
+        {1: "int key"},
+        {"bad": object()},
+        {"bad": Custom()},
+        {"bad": 1 << 100},
+        "\ud800",
+        cycle,
+        [deep],
+    ]:
+        if value is deep:
+            continue
+        assert guard.json_tree_size(value) is None, value
+
+
+def test_chatml_observer_flags_match_records_and_parts():
+    records = [
+        {"type": "turn"},
+        {"type": "message", "role": "user", "content": "hello", "item_id": "u1"},
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "Checking.",
+            "visibility": "commentary",
+            "item_id": "a1",
+        },
+        {
+            "type": "function_call",
+            "call_id": "c1",
+            "name": "lookup",
+            "arguments": '{"q":1}',
+            "item_id": "f1",
+        },
+        {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+        {"type": "message", "role": "assistant", "content": "Done.", "item_id": "a2"},
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "Note.",
+            "phase": "commentary",
+            "item_id": "a3",
+        },
+    ]
+    projected = guard.project_chatml(records, None, True, True)
+    assert projected == [
+        {"role": "user", "content": "hello"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "lookup", "arguments": '{"q":1}'},
+                }
+            ],
+            "content": "Checking.",
+            "phase": "commentary",
+            "message_id": "a1",
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        {"role": "assistant", "content": "Done.", "message_id": "a2"},
+        {
+            "role": "assistant",
+            "content": "Note.",
+            "phase": "commentary",
+            "message_id": "a3",
+        },
+    ]
+    # Commentary immediately after a completed tool group stays separate.
+    separate = [
+        {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "Checking.",
+            "visibility": "commentary",
+            "item_id": "a1",
+        },
+        {"type": "message", "role": "assistant", "content": "Done.", "item_id": "a2"},
+    ]
+    expected = guard.project_chatml(separate, None, True, True)
+    parts = guard.chatml_json_parts(separate, 512, None, True, True)
+    assert parts is not None
+    assert b"".join(guard.json_utf8_blocks(parts, 4096)) == msgspec.json.encode(
+        expected
+    )
+    assert guard.project_chatml(separate) != expected
+    assert guard.project_chatml(separate, None, True, False) != expected
+    assert guard.project_chatml(separate, None, False, True) != expected
+
+
+def test_chatml_observer_flags_validate_and_decline():
+    base = [{"type": "message", "role": "assistant", "content": "hi", "item_id": "a1"}]
+    assert guard.project_chatml(base, None, False, True) == [
+        {"role": "assistant", "content": "hi", "message_id": "a1"}
+    ]
+    assert guard.project_chatml(base, None, True, True) == [
+        {"role": "assistant", "content": "hi", "message_id": "a1"}
+    ]
+    assert guard.project_chatml(
+        [{"type": "message", "role": "user", "content": "hi", "item_id": "u1"}],
+        None,
+        True,
+        True,
+    ) == [{"role": "user", "content": "hi"}]
+    assert (
+        guard.project_chatml(
+            [{"type": "message", "role": "assistant", "content": "hi", "item_id": 1}],
+            None,
+            False,
+            True,
+        )
+        is None
+    )
+    assert (
+        guard.project_chatml(
+            [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": "hi",
+                    "phase": "commentary",
+                }
+            ],
+            None,
+            False,
+            True,
+        )
+        is None
+    )
+    assert (
+        guard.project_chatml(
+            [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": "hi",
+                    "phase": "other",
+                }
+            ],
+            None,
+            True,
+            False,
+        )
+        is None
+    )
+    for bad in [0, 1, None, "yes"]:
+        with pytest.raises(TypeError):
+            guard.project_chatml(base, None, bad)
+        with pytest.raises(TypeError):
+            guard.chatml_json_parts(base, 512, None, bad)

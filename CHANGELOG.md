@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Added optional native `json_guard.copy_plain_tree` and `same_plain_tree` for alias-free builtin history snapshots and exact structural comparison.
+- Added optional native `json_guard.json_tree_size` for counting compact JSON bytes without encoding supported plain trees.
+- Extended `project_chatml` and `chatml_json_parts` with optional `include_commentary` and `include_message_ids` flags for observer snapshots.
+
+### Changed
+- Accelerated `json_utf8_blocks` emission of long Latin-1 and wide Unicode strings by processing vector blocks instead of rescanning per code point.
+
 ## [0.19.0] - 2026-12-29
 
 ### Added

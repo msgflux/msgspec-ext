@@ -1,11 +1,12 @@
-/* Project plain response records for ChatML consumers that omit reasoning,
-   item IDs and phase labels. Unsupported records require a full replay. */
+/* Project plain response records for ChatML consumers. Unsupported records
+   require a full replay; optional flags add observer commentary phases and
+   assistant message IDs without invoking Python callbacks. */
 
 typedef struct {
   TextParts text;
   /* Borrowed only during the callback-free bytes walk. */
-  PyObject *pending;
-  int emitted, group, after_group;
+  PyObject *pending, *pending_id;
+  int emitted, group, after_group, pending_phase;
 } ChatWriter;
 
 static int chat_bytes(TextParts *s, const char *data, Py_ssize_t n) {
@@ -18,23 +19,40 @@ static int chat_bytes(TextParts *s, const char *data, Py_ssize_t n) {
 
 #define PUT(literal) chat_bytes(s, literal, sizeof(literal) - 1)
 
+static int chat_phase(TextParts *s) {
+  static const char value[] = ",\"phase\":\"commentary\"";
+  return chat_bytes(s, value, sizeof(value) - 1);
+}
+
+static int chat_message_id(TextParts *s, PyObject *id) {
+  return PUT(",\"message_id\":") && text_string(s, id);
+}
+
 /* Delay assistant commentary until the next visible row determines whether
    content belongs after tool_calls or in its own assistant message. */
 static int chat_finish(ChatWriter *w) {
   TextParts *s = &w->text;
   w->after_group = w->group;
   if (w->group) {
-    if (!PUT("]") || (w->pending &&
-        (!PUT(",\"content\":") || !text_string(s, w->pending))) || !PUT("}"))
+    if (!PUT("]") ||
+        (w->pending &&
+         (!PUT(",\"content\":") || !text_string(s, w->pending))) ||
+        (w->pending && w->pending_phase && !chat_phase(s)) ||
+        (w->pending_id && !chat_message_id(s, w->pending_id)) || !PUT("}"))
       return 0;
     w->group = 0;
   } else if (w->pending) {
-    if ((w->emitted && !PUT(",")) || !PUT("{\"role\":\"assistant\",\"content\":") ||
-        !text_string(s, w->pending) || !PUT("}"))
+    if ((w->emitted && !PUT(",")) ||
+        !PUT("{\"role\":\"assistant\",\"content\":") ||
+        !text_string(s, w->pending) ||
+        (w->pending_phase && !chat_phase(s)) ||
+        (w->pending_id && !chat_message_id(s, w->pending_id)) || !PUT("}"))
       return 0;
     w->emitted = 1;
   }
   w->pending = NULL;
+  w->pending_id = NULL;
+  w->pending_phase = 0;
   return 1;
 }
 
@@ -55,38 +73,61 @@ static int chat_call(ChatWriter *w, PyObject *id, PyObject *name, PyObject *args
          text_string(s, args) && PUT("}}");
 }
 
-static int chat_message(ChatWriter *w, PyObject *role, PyObject *id,
-                        PyObject *content, int commentary) {
+static int chat_message(ChatWriter *w, PyObject *role, PyObject *tool_call_id,
+                        PyObject *content, int commentary, int phase,
+                        PyObject *message_id) {
   TextParts *s = &w->text;
   if (!chat_finish(w))
     return 0;
   if (commentary) {
     w->pending = content;
+    w->pending_phase = phase;
+    w->pending_id = message_id;
     return 1;
   }
   if (w->emitted && !PUT(","))
     return 0;
   w->emitted = 1;
   return PUT("{\"role\":") && text_string(s, role) &&
-         (!id || (PUT(",\"tool_call_id\":") && text_string(s, id))) &&
-         PUT(",\"content\":") && text_string(s, content) && PUT("}");
+         (!tool_call_id ||
+          (PUT(",\"tool_call_id\":") && text_string(s, tool_call_id))) &&
+         PUT(",\"content\":") && text_string(s, content) &&
+         (!phase || chat_phase(s)) &&
+         (!message_id || chat_message_id(s, message_id)) && PUT("}");
 }
 #undef PUT
 
+/* 1 found (or absent for None/empty), 0 unsupported, -1 Python error. */
+static inline int chat_item_id(PyObject *row, PyObject *key, PyObject **result) {
+  PyObject *id = PyDict_GetItemWithError(row, key);
+  if (!id)
+    return PyErr_Occurred() ? -1 : 1;
+  if (id == Py_None) {
+    *result = NULL;
+    return 1;
+  }
+  if (!PyUnicode_CheckExact(id))
+    return 0;
+  *result = PyUnicode_GET_LENGTH(id) ? id : NULL;
+  return 1;
+}
+
 static inline PyObject *chat_project(PyObject *items, SizeCache *cache,
-                                     ChatWriter *writer) {
+                                     ChatWriter *writer, int include_commentary,
+                                     int include_message_ids) {
   if (!PyList_CheckExact(items))
     return PyErr_Format(PyExc_TypeError, "expected a list of records");
 
   /* Local keys avoid shared Python objects across interpreters. */
   enum {
     TAG, ROLE, CONTENT, VISIBILITY, CALL_ID, NAME, ARGUMENTS, ID, FUNCTION,
-    TOOL_CALLS, OUTPUT, TOOL_CALL_ID, ASSISTANT, TOOL, PROVIDER_STATE, PHASE, NKEYS
+    TOOL_CALLS, OUTPUT, TOOL_CALL_ID, ASSISTANT, TOOL, PROVIDER_STATE, PHASE,
+    ITEM_ID, MESSAGE_ID, COMMENTARY, NKEYS
   };
   static const char *const names[NKEYS] = {
     "type", "role", "content", "visibility", "call_id", "name", "arguments",
     "id", "function", "tool_calls", "output", "tool_call_id", "assistant",
-    "tool", "provider_state", "phase"
+    "tool", "provider_state", "phase", "item_id", "message_id", "commentary"
   };
   PyObject *keys[NKEYS] = {NULL};
   PyObject *out = NULL, *msg = NULL, *call = NULL, *fn = NULL, *calls = NULL;
@@ -135,20 +176,43 @@ static inline PyObject *chat_project(PyObject *items, SizeCache *cache,
       goto decline;
     if (MATCH(tag, "message")) {
       PyObject *role = FIELD(ROLE), *content = FIELD(CONTENT);
-      PyObject *visibility = FIELD(VISIBILITY);
-      if (!IS_TEXT(role) || !IS_TEXT(content) || FIELD(PHASE) ||
-          (visibility && (!IS_TEXT(visibility) || !MATCH(visibility, "commentary"))))
+      PyObject *visibility = FIELD(VISIBILITY), *phase = FIELD(PHASE);
+      if (!IS_TEXT(role) || !IS_TEXT(content))
         goto decline;
+      if (phase &&
+          (!include_commentary || !IS_TEXT(phase) ||
+           !MATCH(phase, "commentary") || !MATCH(role, "assistant")))
+        goto decline;
+      if (visibility &&
+          (!IS_TEXT(visibility) || !MATCH(visibility, "commentary")))
+        goto decline;
+      int visibility_commentary =
+          visibility && MATCH(visibility, "commentary");
+      int assistant = MATCH(role, "assistant");
+      int delay = visibility_commentary && assistant;
+      int output_phase =
+          include_commentary && assistant &&
+          (visibility_commentary || (phase && MATCH(phase, "commentary")));
+      PyObject *message_id = NULL;
+      if (include_message_ids && assistant) {
+        int found = chat_item_id(row, keys[ITEM_ID], &message_id);
+        if (found != 1)
+          goto decline;
+      }
       remember_text(cache, content);
       if (writer) {
-        if (!chat_message(writer, role, NULL, content,
-                          visibility && MATCH(role, "assistant")))
+        if (!chat_message(writer, role, NULL, content, delay, output_phase,
+                          message_id))
           goto decline;
         continue;
       }
       SET(msg, ROLE, role);
       SET(msg, CONTENT, content);
-      commentary = visibility && MATCH(role, "assistant");
+      if (output_phase)
+        SET(msg, PHASE, keys[COMMENTARY]);
+      if (message_id)
+        SET(msg, MESSAGE_ID, message_id);
+      commentary = delay;
     } else if (MATCH(tag, "function_call")) {
       PyObject *id = FIELD(CALL_ID), *name = FIELD(NAME), *args = FIELD(ARGUMENTS);
       if (!IS_TEXT(id) || !PyUnicode_GET_LENGTH(id) || !IS_TEXT(name) ||
@@ -194,6 +258,20 @@ static inline PyObject *chat_project(PyObject *items, SizeCache *cache,
         if (!content)
           goto decline;
         SET(msg, CONTENT, content);
+        if (include_commentary) {
+          PyObject *prior_phase = PyDict_GetItemWithError(prev, keys[PHASE]);
+          if (!prior_phase && PyErr_Occurred())
+            goto decline;
+          if (prior_phase)
+            SET(msg, PHASE, prior_phase);
+        }
+        if (include_message_ids) {
+          PyObject *prior_id = PyDict_GetItemWithError(prev, keys[MESSAGE_ID]);
+          if (!prior_id && PyErr_Occurred())
+            goto decline;
+          if (prior_id)
+            SET(msg, MESSAGE_ID, prior_id);
+        }
         PyList_SET_ITEM(out, n - 1, msg);
         Py_DECREF(prev);
         msg = NULL;
@@ -206,7 +284,7 @@ static inline PyObject *chat_project(PyObject *items, SizeCache *cache,
         goto decline;
       remember_text(cache, output);
       if (writer) {
-        if (!chat_message(writer, keys[TOOL], id, output, 0))
+        if (!chat_message(writer, keys[TOOL], id, output, 0, 0, NULL))
           goto decline;
         continue;
       }
@@ -246,32 +324,61 @@ done:
   return out;
 }
 
+static int chat_flags(PyObject *const *args, Py_ssize_t start, Py_ssize_t argc,
+                      int *include_commentary, int *include_message_ids) {
+  *include_commentary = *include_message_ids = 0;
+  if (argc > start) {
+    if (!PyBool_Check(args[start])) {
+      PyErr_SetString(PyExc_TypeError, "expected boolean include_commentary");
+      return 0;
+    }
+    *include_commentary = args[start] == Py_True;
+  }
+  if (argc > start + 1) {
+    if (!PyBool_Check(args[start + 1])) {
+      PyErr_SetString(PyExc_TypeError, "expected boolean include_message_ids");
+      return 0;
+    }
+    *include_message_ids = args[start + 1] == Py_True;
+  }
+  return 1;
+}
+
 static PyObject *project_chatml(PyObject *self, PyObject *const *args,
                                 Py_ssize_t argc) {
-  if (argc != 1 && argc != 2)
-    return PyErr_Format(PyExc_TypeError, "expected records and optional cache");
-  PyObject *cache = argc == 2 ? args[1] : Py_None;
+  if (argc < 1 || argc > 4)
+    return PyErr_Format(PyExc_TypeError,
+                        "expected records, cache, flags and message_ids");
+  PyObject *cache = argc >= 2 ? args[1] : Py_None;
   if (cache != Py_None && !Py_IS_TYPE(cache, &SizeCacheType))
     return PyErr_Format(PyExc_TypeError, "expected a JSON size cache");
-  return chat_project(args[0], cache == Py_None ? NULL : (SizeCache *)cache, NULL);
+  int include_commentary, include_message_ids;
+  if (!chat_flags(args, 2, argc, &include_commentary, &include_message_ids))
+    return NULL;
+  return chat_project(args[0], cache == Py_None ? NULL : (SizeCache *)cache,
+                      NULL, include_commentary, include_message_ids);
 }
 
 static PyObject *chatml_json_parts(PyObject *self, PyObject *const *args,
                                    Py_ssize_t argc) {
-  if ((argc != 2 && argc != 3) || !PyLong_CheckExact(args[1]))
-    return PyErr_Format(PyExc_TypeError, "expected records, minimum and optional cache");
+  if ((argc < 2 || argc > 5) || !PyLong_CheckExact(args[1]))
+    return PyErr_Format(PyExc_TypeError,
+                        "expected records, minimum, cache and flags");
   Py_ssize_t minimum = PyLong_AsSsize_t(args[1]);
   if (PyErr_Occurred())
     return NULL;
   /* All fixed JSON keys and values must remain inline. */
   if (minimum <= 12 || minimum > (TEXT_BUFFER - 2) / 6)
     return PyErr_Format(PyExc_ValueError, "invalid string threshold");
-  PyObject *cache = argc == 3 ? args[2] : Py_None;
+  PyObject *cache = argc >= 3 ? args[2] : Py_None;
   if (cache != Py_None && !Py_IS_TYPE(cache, &SizeCacheType))
     return PyErr_Format(PyExc_TypeError, "expected a JSON size cache");
+  int include_commentary, include_message_ids;
+  if (!chat_flags(args, 3, argc, &include_commentary, &include_message_ids))
+    return NULL;
   ChatWriter writer = {.text = {.minimum = minimum}};
   PyObject *out = chat_project(args[0], cache == Py_None ? NULL : (SizeCache *)cache,
-                               &writer);
+                               &writer, include_commentary, include_message_ids);
   Py_XDECREF(writer.text.block);
   return out;
 }
