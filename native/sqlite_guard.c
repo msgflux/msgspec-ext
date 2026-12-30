@@ -1,6 +1,10 @@
 #include <sqlite3ext.h>
 #include "msgpack_frame.h"
-SQLITE_EXTENSION_INIT1
+#include <stdatomic.h>
+
+// Connections can load this library concurrently. Publish the dispatch table
+// once and decline a second SQLite runtime with a different API table.
+static _Atomic(const sqlite3_api_routines *) sqlite3_api;
 
 // Inspect the borrowed bytes synchronously. No SQLite pointer escapes.
 static void guard(sqlite3_context *ctx, int argc, sqlite3_value **args) {
@@ -19,7 +23,10 @@ static void guard(sqlite3_context *ctx, int argc, sqlite3_value **args) {
 
 int sqlite3_extension_init(sqlite3 *db, char **error,
                            const sqlite3_api_routines *api) {
-  SQLITE_EXTENSION_INIT2(api);
+  const sqlite3_api_routines *expected = NULL;
+  if (!atomic_compare_exchange_strong(&sqlite3_api, &expected, api) &&
+      expected != api)
+    return SQLITE_ERROR;
   if (sqlite3_libversion_number() < 3031000)
     return SQLITE_ERROR;
   return sqlite3_create_function(db, "msgspec_map", 2,

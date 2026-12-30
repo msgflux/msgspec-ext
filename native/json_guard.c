@@ -10,11 +10,13 @@
 #define SIZE_SLICE (TEXT_BUFFER / 6)
 #define SIZE_STEPS 4096
 #define MATCH_LIMIT 64
-#ifdef Py_GIL_DISABLED
-#error "json_guard requires a GIL-enabled CPython"
+#include "guard_reads.h"
+#if PY_VERSION_HEX < 0x030d0000
+#define Py_BEGIN_CRITICAL_SECTION(obj) {
+#define Py_END_CRITICAL_SECTION() }
 #endif
 
-/* GIL held throughout. No user code, conversions or allocations in the walk. */
+/* Exact builtins only. No conversions or calls to user-defined methods. */
 static int walk(PyObject *v, PyObject **path, int *budget, int depth,
                 Py_ssize_t low, Py_ssize_t high) {
   if (--*budget < 0)
@@ -33,14 +35,15 @@ static int walk(PyObject *v, PyObject **path, int *budget, int depth,
     if (path[i] == v)
       return 0;
   path[depth] = v;
+  READ_VIEW(node, v, *budget, 0);
   if (PyList_CheckExact(v)) {
-    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(v); i++)
-      if (!walk(PyList_GET_ITEM(v, i), path, budget, depth + 1, low, high))
+    for (Py_ssize_t i = 0; i < VIEW_SIZE(node); i++)
+      if (!walk(VIEW_ITEM(node, i), path, budget, depth + 1, low, high))
         return 0;
   } else {
     Py_ssize_t pos = 0;
     PyObject *key, *value;
-    while (PyDict_Next(v, &pos, &key, &value))
+    while (VIEW_NEXT(node, &pos, &key, &value))
       if (!PyUnicode_CheckExact(key) ||
           !walk(value, path, budget, depth + 1, low, high))
         return 0;
@@ -76,14 +79,15 @@ static int find_strings(PyObject *v, StringSearch *s, int depth) {
     if (s->path[i] == v)
       return 0;
   s->path[depth] = v;
+  READ_VIEW(node, v, s->budget, 0);
   if (PyList_CheckExact(v)) {
-    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(v); i++)
-      if (!find_strings(PyList_GET_ITEM(v, i), s, depth + 1))
+    for (Py_ssize_t i = 0; i < VIEW_SIZE(node); i++)
+      if (!find_strings(VIEW_ITEM(node, i), s, depth + 1))
         return 0;
   } else {
     Py_ssize_t pos = 0;
     PyObject *key, *value;
-    while (PyDict_Next(v, &pos, &key, &value))
+    while (VIEW_NEXT(node, &pos, &key, &value))
       if (!find_strings(value, s, depth + 1))
         return 0;
   }
@@ -142,9 +146,12 @@ static PyObject *eligible_text_indices(PyObject *self, PyObject *const *args,
   if (!walk(args[0], path, &budget, 0, 1, 0))
     Py_RETURN_NONE;
 
-  /* All keys are now known to be exact strings. No Python callbacks or
-     allocations while holding borrowed pointers into the validated tree. */
-  PyObject *records = PyDict_GetItemWithError(args[0], args[1]);
+  OWNED PyObject *root = record_view(args[0]);
+  if (!root)
+    return NULL;
+  if (!PyDict_CheckExact(root))
+    Py_RETURN_NONE;
+  PyObject *records = PyDict_GetItemWithError(root, args[1]);
   if (!records && PyErr_Occurred())
     return NULL;
   Py_ssize_t size = records && PyList_CheckExact(records)
@@ -152,7 +159,9 @@ static PyObject *eligible_text_indices(PyObject *self, PyObject *const *args,
                         : 0;
   Py_ssize_t positions[MATCH_LIMIT], count = 0;
   for (Py_ssize_t i = 0; i < size; i++) {
-    PyObject *record = PyList_GET_ITEM(records, i);
+    OWNED PyObject *record = record_at(records, i);
+    if (!record)
+      return NULL;
     if (!PyDict_CheckExact(record))
       continue;
     PyObject *value = PyDict_GetItemWithError(record, args[2]);
@@ -197,12 +206,7 @@ static Py_ssize_t opening(const char *s, Py_ssize_t i) {
   return -1;
 }
 
-static PyObject *omit_string(PyObject *self, PyObject *const *args,
-                             Py_ssize_t argc) {
-  if (argc != 2 || !PyByteArray_CheckExact(args[0]) ||
-      !PyBytes_CheckExact(args[1]))
-    return PyErr_Format(PyExc_TypeError,
-                        "expected bytearray and encoded bytes key");
+static PyObject *omit_locked(PyObject *const *args) {
   PyObject *b = args[0];
   if (((PyByteArrayObject *)b)->ob_exports)
     Py_RETURN_FALSE;
@@ -247,6 +251,19 @@ static PyObject *omit_string(PyObject *self, PyObject *const *args,
   Py_RETURN_FALSE;
 }
 
+static PyObject *omit_string(PyObject *self, PyObject *const *args,
+                             Py_ssize_t argc) {
+  if (argc != 2 || !PyByteArray_CheckExact(args[0]) ||
+      !PyBytes_CheckExact(args[1]))
+    return PyErr_Format(PyExc_TypeError,
+                        "expected bytearray and encoded bytes key");
+  PyObject *result;
+  Py_BEGIN_CRITICAL_SECTION(args[0]);
+  result = omit_locked(args);
+  Py_END_CRITICAL_SECTION();
+  return result;
+}
+
 #include "msgpack_guard.h"
 
 /* For Python snapshots, bytes and non-finite floats can be shared as-is.
@@ -255,9 +272,7 @@ static inline int immutable_leaf(PyObject *x) {
   return PyUnicode_CheckExact(x) || x == Py_None || PyBool_Check(x) ||
          PyLong_CheckExact(x) || PyFloat_CheckExact(x) || PyBytes_CheckExact(x);
 }
-/* Track all mutable objects, including completed sibling branches. The
-   argument keeps them alive and the walk never calls Python or releases
-   the GIL. Only the pointer table grows, capped by WALK_BUDGET. */
+/* The alias table must retain identities even after leaving a sibling. */
 #define INLINE_SLOTS 32
 typedef struct {
   PyObject **slots;
@@ -294,9 +309,21 @@ static int tree_guard_insert(TreeGuard *s, PyObject *v) {
   size_t pos = tree_slot(s->slots, s->capacity, v);
   if (s->slots[pos])
     return 0;
+#ifdef Py_GIL_DISABLED
+  Py_INCREF(v);
+#endif
   s->slots[pos] = v;
   s->used++;
   return 1;
+}
+
+static void tree_guard_release(TreeGuard *guard) {
+#ifdef Py_GIL_DISABLED
+  for (size_t i = 0; i < guard->capacity; i++)
+    Py_XDECREF(guard->slots[i]);
+#endif
+  if (guard->capacity != INLINE_SLOTS)
+    PyMem_Free(guard->slots);
 }
 
 /* 1 verified, 0 invalid, -1 inconclusive. */
@@ -312,16 +339,17 @@ static int tree_walk(TreeGuard *s, PyObject *v, int depth) {
   int inserted = tree_guard_insert(s, v);
   if (inserted <= 0)
     return inserted;
+  READ_VIEW(node, v, s->budget, -1);
   if (PyList_CheckExact(v)) {
-    for (Py_ssize_t i = 0; i < PyList_GET_SIZE(v); i++) {
-      int result = tree_walk(s, PyList_GET_ITEM(v, i), depth + 1);
+    for (Py_ssize_t i = 0; i < VIEW_SIZE(node); i++) {
+      int result = tree_walk(s, VIEW_ITEM(node, i), depth + 1);
       if (result != 1)
         return result;
     }
   } else {
     PyObject *key, *child;
     Py_ssize_t offset = 0;
-    while (PyDict_Next(v, &offset, &key, &child)) {
+    while (VIEW_NEXT(node, &offset, &key, &child)) {
       if (!PyUnicode_CheckExact(key))
         return 0;
       int result = tree_walk(s, child, depth + 1);
@@ -336,8 +364,7 @@ static PyObject *is_plain_tree(PyObject *self, PyObject *v) {
   PyObject *slots[INLINE_SLOTS] = {0};
   TreeGuard guard = {slots, INLINE_SLOTS, 0, WALK_BUDGET};
   int result = tree_walk(&guard, v, 0);
-  if (guard.capacity != INLINE_SLOTS)
-    PyMem_Free(guard.slots);
+  tree_guard_release(&guard);
   if (result < 0)
     Py_RETURN_NONE;
   return PyBool_FromLong(result);
@@ -358,17 +385,18 @@ static int copy_plain_value(PyObject *v, TreeGuard *g, int depth, PyObject **out
   int inserted = tree_guard_insert(g, v);
   if (inserted != 1)
     return inserted < 0 ? -1 : 0;
+  READ_VIEW(node, v, g->budget, 0);
   if (PyList_CheckExact(v)) {
-    Py_ssize_t n = PyList_GET_SIZE(v);
+    Py_ssize_t n = VIEW_SIZE(node);
     PyObject *copy = PyList_New(n);
     if (!copy)
       return -1;
     for (Py_ssize_t i = 0; i < n; i++) {
-      if (i >= PyList_GET_SIZE(v)) {
+      if (i >= VIEW_SIZE(node)) {
         Py_DECREF(copy);
         return 0;
       }
-      PyObject *child = PyList_GET_ITEM(v, i);
+      PyObject *child = VIEW_ITEM(node, i);
       Py_INCREF(child);
       PyObject *child_copy = NULL;
       int result = copy_plain_value(child, g, depth + 1, &child_copy);
@@ -378,27 +406,27 @@ static int copy_plain_value(PyObject *v, TreeGuard *g, int depth, PyObject **out
         Py_DECREF(copy);
         return result;
       }
-      if (i >= PyList_GET_SIZE(v) || PyList_GET_ITEM(v, i) != child) {
+      if (i >= VIEW_SIZE(node) || VIEW_ITEM(node, i) != child) {
         Py_DECREF(child_copy);
         Py_DECREF(copy);
         return 0;
       }
       PyList_SET_ITEM(copy, i, child_copy);
     }
-    if (PyList_GET_SIZE(v) != n) {
+    if (VIEW_SIZE(node) != n) {
       Py_DECREF(copy);
       return 0;
     }
     *out = copy;
     return 1;
   }
-  Py_ssize_t n = PyDict_GET_SIZE(v);
+  Py_ssize_t n = VIEW_SIZE(node);
   PyObject *copy = PyDict_New();
   if (!copy)
     return -1;
   PyObject *key, *value;
   Py_ssize_t pos = 0, count = 0;
-  while (count < n && PyDict_Next(v, &pos, &key, &value)) {
+  while (count < n && VIEW_NEXT(node, &pos, &key, &value)) {
     count++;
     if (!PyUnicode_CheckExact(key)) {
       Py_DECREF(copy);
@@ -424,7 +452,7 @@ static int copy_plain_value(PyObject *v, TreeGuard *g, int depth, PyObject **out
       return -1;
     }
   }
-  if (count != n || PyDict_GET_SIZE(v) != n) {
+  if (count != n || VIEW_SIZE(node) != n) {
     Py_DECREF(copy);
     return 0;
   }
@@ -439,8 +467,7 @@ static PyObject *copy_plain_tree(PyObject *self, PyObject *v) {
   PyObject *result = NULL;
   int status = copy_plain_value(v, &guard, 0, &result);
   Py_DECREF(v);
-  if (guard.capacity != INLINE_SLOTS)
-    PyMem_Free(guard.slots);
+  tree_guard_release(&guard);
   if (status < 0) {
     Py_XDECREF(result);
     return NULL;
@@ -455,43 +482,51 @@ static PyObject *copy_plain_tree(PyObject *self, PyObject *v) {
 /* Exact structural/identity comparison matching history_copy.same_history_copy.
    Leaves must be the same object; dicts keep insertion order and exact keys. */
 #define SAME_TREE_LIMIT 900
-static int same_plain_value(PyObject *a, PyObject *b, int depth, int *budget) {
+static int same_plain_value(PyObject *a, PyObject *b, int depth, int *budget,
+                            int remaining) {
   if (depth > SAME_TREE_LIMIT || --*budget < 0)
     return 0;
   PyTypeObject *ta = Py_TYPE(a), *tb = Py_TYPE(b);
   if (ta != tb)
     return 0;
+  if (ta != &PyList_Type && ta != &PyDict_Type)
+    return a == b && immutable_leaf(a);
+  READ_VIEW(left, a, remaining, 0);
+  READ_VIEW(right, b, remaining, 0);
+#ifdef Py_GIL_DISABLED
+  /* Bound simultaneous snapshots even for wide self-referential inputs. */
+  remaining -= (int)VIEW_SIZE(left);
+#endif
   if (ta == &PyList_Type) {
-    Py_ssize_t n = PyList_GET_SIZE(a);
-    if (n != PyList_GET_SIZE(b))
+    Py_ssize_t n = VIEW_SIZE(left);
+    if (n != VIEW_SIZE(right))
       return 0;
     for (Py_ssize_t i = 0; i < n; i++)
-      if (!same_plain_value(PyList_GET_ITEM(a, i), PyList_GET_ITEM(b, i),
-                            depth + 1, budget))
+      if (!same_plain_value(VIEW_ITEM(left, i), VIEW_ITEM(right, i),
+                            depth + 1, budget, remaining))
         return 0;
     return 1;
   }
-  if (ta == &PyDict_Type) {
-    Py_ssize_t n = PyDict_GET_SIZE(a);
-    if (n != PyDict_GET_SIZE(b))
+  else {
+    Py_ssize_t n = VIEW_SIZE(left);
+    if (n != VIEW_SIZE(right))
       return 0;
     PyObject *ka, *va, *kb, *vb;
     Py_ssize_t posa = 0, posb = 0;
     for (Py_ssize_t i = 0; i < n; i++) {
-      if (!PyDict_Next(a, &posa, &ka, &va) ||
-          !PyDict_Next(b, &posb, &kb, &vb))
+      if (!VIEW_NEXT(left, &posa, &ka, &va) ||
+          !VIEW_NEXT(right, &posb, &kb, &vb))
         return 0;
       if (!PyUnicode_CheckExact(ka) || !PyUnicode_CheckExact(kb) ||
           PyUnicode_Compare(ka, kb) != 0)
         return 0;
       if (va == vb && PyUnicode_CheckExact(va))
         continue;
-      if (!same_plain_value(va, vb, depth + 1, budget))
+      if (!same_plain_value(va, vb, depth + 1, budget, remaining))
         return 0;
     }
     return 1;
   }
-  return a == b && immutable_leaf(a);
 }
 
 static PyObject *same_plain_tree(PyObject *self, PyObject *const *args,
@@ -499,10 +534,18 @@ static PyObject *same_plain_tree(PyObject *self, PyObject *const *args,
   if (argc != 2)
     return PyErr_Format(PyExc_TypeError, "expected source and copied");
   int budget = WALK_BUDGET;
-  return PyBool_FromLong(same_plain_value(args[0], args[1], 0, &budget));
+  return PyBool_FromLong(same_plain_value(args[0], args[1], 0, &budget, WALK_BUDGET));
 }
 
 static PyObject *copy_flat(PyObject *self, PyObject *v) {
+#ifdef Py_GIL_DISABLED
+  // Validate the actual detached container, not a prior version of the input.
+  OWNED PyObject *snapshot = PyList_CheckExact(v)
+      ? PyList_GetSlice(v, 0, PY_SSIZE_T_MAX) : record_view(v);
+  if (!snapshot)
+    return NULL;
+  v = snapshot;
+#endif
   if (PyDict_CheckExact(v)) {
     PyObject *key, *value;
     Py_ssize_t pos = 0;
@@ -510,14 +553,22 @@ static PyObject *copy_flat(PyObject *self, PyObject *v) {
       if (!PyUnicode_CheckExact(key) || !immutable_leaf(value))
         Py_RETURN_NONE;
     }
+#ifdef Py_GIL_DISABLED
+    return Py_NewRef(v);
+#else
     return PyDict_Copy(v);
+#endif
   }
   if (PyList_CheckExact(v)) {
     Py_ssize_t n = PyList_GET_SIZE(v);
     for (Py_ssize_t i = 0; i < n; i++)
       if (!immutable_leaf(PyList_GET_ITEM(v, i)))
         Py_RETURN_NONE;
+#ifdef Py_GIL_DISABLED
+    return Py_NewRef(v);
+#else
     return PyList_GetSlice(v, 0, n);
+#endif
   }
   Py_RETURN_NONE;
 }
@@ -551,7 +602,12 @@ static PyObject *unique_strings(PyObject *self, PyObject *const *args,
     return NULL;
   Py_ssize_t count = PyList_GET_SIZE(args[0]);
   for (Py_ssize_t i = 0; i < count; i++) {
-    PyObject *field = string_field(PyList_GET_ITEM(args[0], i), args[1]);
+    OWNED PyObject *row = record_at(args[0], i);
+    if (!row) {
+      Py_DECREF(seen);
+      return NULL;
+    }
+    PyObject *field = string_field(row, args[1]);
     if (field == NULL)
       goto decline;
     if (PySet_Add(seen, field) < 0) {
@@ -580,7 +636,12 @@ static PyObject *distinct_strings(PyObject *self, PyObject *const *args,
     return NULL;
   Py_ssize_t count = PyList_GET_SIZE(args[0]);
   for (Py_ssize_t i = 0; i < count; i++) {
-    PyObject *field = string_field(PyList_GET_ITEM(args[0], i), args[1]);
+    OWNED PyObject *row = record_at(args[0], i);
+    if (!row) {
+      Py_DECREF(seen);
+      return NULL;
+    }
+    PyObject *field = string_field(row, args[1]);
     if (field == NULL) {
       Py_DECREF(seen);
       Py_RETURN_NONE;
@@ -868,14 +929,15 @@ static int tree_size_walk(PyObject *v, PyObject **path, int depth, int *budget,
     if (path[i] == v)
       return 0;
   path[depth] = v;
+  READ_VIEW(node, v, *budget, 0);
   if (PyList_CheckExact(v)) {
     if (!add_json_size(total, 2))
       return -1;
-    Py_ssize_t n = PyList_GET_SIZE(v);
+    Py_ssize_t n = VIEW_SIZE(node);
     for (Py_ssize_t i = 0; i < n; i++) {
       if (i && !add_json_size(total, 1))
         return -1;
-      int result = tree_size_walk(PyList_GET_ITEM(v, i), path, depth + 1,
+      int result = tree_size_walk(VIEW_ITEM(node, i), path, depth + 1,
                                   budget, total);
       if (result != 1)
         return result;
@@ -887,7 +949,7 @@ static int tree_size_walk(PyObject *v, PyObject **path, int depth, int *budget,
   PyObject *key, *child;
   Py_ssize_t pos = 0;
   Py_ssize_t first = 1;
-  while (PyDict_Next(v, &pos, &key, &child)) {
+  while (VIEW_NEXT(node, &pos, &key, &child)) {
     if (!PyUnicode_CheckExact(key))
       return 0;
     if (!first && !add_json_size(total, 1))
@@ -960,22 +1022,25 @@ static PyObject *json_size_step(PyObject *self, PyObject *const *args,
       Py_ssize_t stop = length - offset > SIZE_SLICE ? offset + SIZE_SLICE : length;
       /* Reuse only canonical slices. Arbitrary starting offsets remain
          valid and must neither consume nor populate another cursor's slot. */
-      SizeEntry *slot = NULL;
       if (cache && offset % SIZE_SLICE == 0) {
         Py_ssize_t slice = offset / SIZE_SLICE;
-        slot = size_slot(cache, part, slice);
+        Py_BEGIN_CRITICAL_SECTION(cache);
+        SizeEntry *slot = size_slot(cache, part, slice);
         if (slot->text != part || slot->slice != slice)
           slot = NULL;
-      }
-      if (slot && slot->bytes) {
-        add = slot->bytes;
+        if (slot && slot->bytes) {
+          add = slot->bytes;
+        } else {
+          add = escaped_size(part, offset, stop);
+          if (slot && add >= 0)
+            slot->bytes = (uint16_t)add;
+        }
+        Py_END_CRITICAL_SECTION();
       } else {
         add = escaped_size(part, offset, stop);
-        if (add < 0)
-          Py_RETURN_NONE;
-        if (slot)
-          slot->bytes = (uint16_t)add;
       }
+      if (add < 0)
+        Py_RETURN_NONE;
       if (!offset)
         add += 2;
       offset = stop;
@@ -1224,7 +1289,7 @@ static inline Py_ssize_t wide_run(const void *data, int kind, Py_ssize_t length,
 }
 #endif
 
-static PyObject *blocks_next(PyObject *self) {
+static PyObject *blocks_next_locked(PyObject *self) {
   JsonBlocks *it = (JsonBlocks *)self;
   Py_ssize_t count = PyTuple_GET_SIZE(it->parts);
   if (it->index == count || !it->limit)
@@ -1317,6 +1382,14 @@ static PyObject *blocks_next(PyObject *self) {
   return block;
 }
 
+static PyObject *blocks_next(PyObject *self) {
+  PyObject *result;
+  Py_BEGIN_CRITICAL_SECTION(self);
+  result = blocks_next_locked(self);
+  Py_END_CRITICAL_SECTION();
+  return result;
+}
+
 static PyTypeObject JsonBlocksType = {
     PyVarObject_HEAD_INIT(NULL, 0)
     .tp_name = "msgspec_ext.json_guard._JsonBlocks",
@@ -1384,7 +1457,11 @@ static int plain_keys(PyObject *map) {
   return 1;
 }
 
-static int apply_record(PyObject *row, PyObject *const *args, PyObject *pending) {
+static int apply_record(PyObject *original, PyObject *const *args,
+                        PyObject *rules, PyObject *pending) {
+  OWNED PyObject *row = record_view(original);
+  if (!row)
+    return 0;
   if (!plain_keys(row))
     return 0;
   PyObject *id = PyDict_GetItemWithError(row, args[3]);
@@ -1402,9 +1479,9 @@ static int apply_record(PyObject *row, PyObject *const *args, PyObject *pending)
     return !PyErr_Occurred();
   if (!PyUnicode_CheckExact(tag))
     return 0;
-  PyObject *action = PyDict_GetItemWithError(args[5], tag);
+  PyObject *action = PyDict_GetItemWithError(rules, tag);
   if (action == Py_True)
-    return PyDict_SetItem(pending, id, row) == 0;
+    return PyDict_SetItem(pending, id, original) == 0;
   if (action == Py_False && PyDict_GetItemWithError(pending, id))
     return PyDict_DelItem(pending, id) == 0;
   return !PyErr_Occurred();
@@ -1422,7 +1499,12 @@ static PyObject *pending_records(PyObject *self, PyObject *const *args,
   Py_ssize_t start = PyLong_AsSsize_t(args[1]);
   if (start == -1 && PyErr_Occurred())
     return NULL;
-  PyObject *items = args[0], *rules = args[5];
+  PyObject *items = args[0];
+  OWNED PyObject *rules = record_view(args[5]);
+  if (!rules)
+    return NULL;
+  if (!PyDict_CheckExact(rules))
+    return PyErr_Format(PyExc_TypeError, "expected string tags and boolean actions");
   /* Allocate before borrowing records or checking rules. */
   PyObject *pending = PyDict_New(), *result = NULL;
   if (!pending)
@@ -1440,7 +1522,12 @@ static PyObject *pending_records(PyObject *self, PyObject *const *args,
     }
   }
   for (Py_ssize_t i = start; i < stop; i++) {
-    if (!apply_record(PyList_GET_ITEM(items, i), args, pending))
+#ifdef Py_GIL_DISABLED
+    OWNED PyObject *item = PyList_GetItemRef(items, i);
+#else
+    PyObject *item = PyList_GET_ITEM(items, i);
+#endif
+    if (!item || !apply_record(item, args, rules, pending))
       goto decline;
     if (PyDict_GET_SIZE(pending) == 0)
       through = i + 1;
@@ -1507,15 +1594,21 @@ static int project_row(PyObject *item, PyObject *tag, PyObject *rules,
 static PyObject *project_map_prefix(PyObject *self, PyObject *const *args,
                                     Py_ssize_t argc) {
   if (argc != 3 || !PyList_CheckExact(args[0]) ||
-      !PyUnicode_CheckExact(args[1]) || !plain_keys(args[2]))
+      !PyUnicode_CheckExact(args[1]) || !PyDict_CheckExact(args[2]))
     return PyErr_Format(PyExc_TypeError, "expected list, str and dict");
   PyObject *items = args[0];
   Py_ssize_t stop = PyList_GET_SIZE(items), i = 0;
   /* Snapshot the rule table. Tuples and exact strings are immutable. */
+#ifdef Py_GIL_DISABLED
+  PyObject *rules = record_view(args[2]);
+#else
+  if (!plain_keys(args[2]))
+    return PyErr_Format(PyExc_TypeError, "expected list, str and dict");
   PyObject *rules = PyDict_Copy(args[2]);
+#endif
   if (!rules)
     return NULL;
-  if (!projection_rules(rules)) {
+  if (!PyDict_CheckExact(rules) || !projection_rules(rules)) {
     Py_DECREF(rules);
     return PyErr_Format(PyExc_TypeError, "expected string tags and three tuples of strings per rule");
   }
@@ -1526,8 +1619,10 @@ static PyObject *project_map_prefix(PyObject *self, PyObject *const *args,
     /* Allocate before borrowing from the list. GC may run finalizers. */
     if (!row && !(row = PyDict_New()))
       goto done;
-    if (i >= PyList_GET_SIZE(items) ||
-        !project_row(PyList_GET_ITEM(items, i), args[1], rules, row))
+    if (i >= PyList_GET_SIZE(items))
+      break;
+    OWNED PyObject *item = record_at(items, i);
+    if (!item || !project_row(item, args[1], rules, row))
       break;
     if (PyDict_GET_SIZE(row)) {
       if (PyList_Append(out, row) < 0)
@@ -1633,8 +1728,9 @@ static int text_walk(TextParts *s, PyObject *v, int depth) {
   int map = PyDict_CheckExact(v);
   if (!map && !PyList_CheckExact(v))
     return 0;
+  READ_VIEW(node, v, s->budget, 0);
   s->buf[s->used++] = map ? '{' : '[';
-  Py_ssize_t pos = 0, n = map ? PyDict_GET_SIZE(v) : PyList_GET_SIZE(v);
+  Py_ssize_t pos = 0, n = VIEW_SIZE(node);
   for (Py_ssize_t i = 0; i < n; i++) {
     if (!text_room(s, 1))
       return 0;
@@ -1642,12 +1738,12 @@ static int text_walk(TextParts *s, PyObject *v, int depth) {
       s->buf[s->used++] = ',';
     PyObject *key, *child;
     if (map) {
-      if (!PyDict_Next(v, &pos, &key, &child) || !PyUnicode_CheckExact(key) ||
+      if (!VIEW_NEXT(node, &pos, &key, &child) || !PyUnicode_CheckExact(key) ||
           !text_string(s, key) || !text_room(s, 1))
         return 0;
       s->buf[s->used++] = ':';
     } else {
-      child = PyList_GET_ITEM(v, i);
+      child = VIEW_ITEM(node, i);
     }
     if (!text_walk(s, child, depth - 1))
       return 0;
@@ -1761,5 +1857,10 @@ PyMODINIT_FUNC PyInit_json_guard(void) {
     return NULL;
   if (PyType_Ready(&AsciiBufferType) < 0 || PyType_Ready(&JsonBlocksType) < 0)
     return NULL;
-  return PyModule_Create(&module);
+  PyObject *m = PyModule_Create(&module);
+#ifdef Py_GIL_DISABLED
+  if (m && PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED) < 0)
+    Py_CLEAR(m);
+#endif
+  return m;
 }
