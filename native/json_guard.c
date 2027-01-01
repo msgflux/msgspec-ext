@@ -1362,6 +1362,21 @@ static inline Py_ssize_t wide_run(const void *data, int kind, Py_ssize_t length,
       used += 16;
       continue;
     }
+    /* Copy a sparse block in spans around the values needing encoding. */
+    unsigned specials = (unsigned)_mm_movemask_epi8(special_bytes(v));
+    if (!(specials & (specials - 1))) {
+      Py_UCS4 c = PyUnicode_READ(kind, data, i + skip);
+      if (c >= 0xd800 && c <= 0xdfff)
+        break;
+      used += skip;
+      used += write_scalar(out + used, c);
+      char narrowed[16];
+      _mm_storeu_si128((__m128i *)narrowed, v);
+      memcpy(out + used, narrowed + skip + 1, 15 - skip);
+      used += 15 - skip;
+      i += 16;
+      continue;
+    }
     /* Wide strings can saturate during narrowing; encode a bounded block
        scalar-wise while only loading each vector once. */
     if (room - used >= 16 * 6) {
