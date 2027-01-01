@@ -1465,3 +1465,24 @@ def test_json_size_long_bmp_surrogates():
         assert guard.json_string_size(text, start, stop) == (
             len(msgspec.json.encode(text[start:stop])) - 2
         )
+
+
+@pytest.mark.parametrize("marker", ['"', "\\", "\x00", "é", "中", "\uffff", "🌍"])
+def test_utf8_blocks_single_special_in_wide_vector(marker):
+    for lane in range(16):
+        # Force both wide string representations even for ASCII escapes.
+        prefix = "a" * lane + marker + "b" * (15 - lane)
+        for suffix in ("中", "🌍"):
+            text = prefix * 16 + suffix
+            encoded = msgspec.json.encode(text)
+            for width in (21, 22, 31, 32, 65):
+                assert list(guard.json_utf8_blocks((text,), width)) == [
+                    encoded[i : i + width] for i in range(0, len(encoded), width)
+                ]
+
+
+def test_utf8_blocks_reports_sparse_surrogate_after_prior_block():
+    blocks = guard.json_utf8_blocks((b"x" * 64, "a" * 17 + "\ud800" + "b" * 64), 64)
+    assert next(blocks) == b"x" * 64
+    with pytest.raises(UnicodeEncodeError):
+        next(blocks)
