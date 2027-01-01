@@ -6,8 +6,8 @@
 #endif
 #if defined(__SSE2__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
-#define HAVE_JSON_SIZE_AVX2 1
-#define JSON_SIZE_AVX2_MIN_CHARS 256
+#define HAVE_JSON_AVX2 1
+#define JSON_AVX2_MIN_CHARS 256
 #endif
 #define LIMIT 64
 #define WALK_BUDGET 65536
@@ -806,7 +806,7 @@ static inline int copy_literals(__m128i v, char *out) {
 }
 #endif
 
-#ifdef HAVE_JSON_SIZE_AVX2
+#ifdef HAVE_JSON_AVX2
 /* Count escapes and the second UTF-8 byte for Latin-1 in 32 lanes. */
 __attribute__((target("avx2")))
 static inline __m256i latin1_extra_avx2(__m256i v) {
@@ -900,8 +900,8 @@ static inline int count_extra(Py_UCS4 c, Py_ssize_t *size) {
 
 static Py_ssize_t escaped_size(PyObject *text, Py_ssize_t start, Py_ssize_t stop) {
   Py_ssize_t size = stop - start;
-#ifdef HAVE_JSON_SIZE_AVX2
-  if (size >= JSON_SIZE_AVX2_MIN_CHARS && __builtin_cpu_supports("avx2")) {
+#ifdef HAVE_JSON_AVX2
+  if (size >= JSON_AVX2_MIN_CHARS && __builtin_cpu_supports("avx2")) {
     if (PyUnicode_KIND(text) == PyUnicode_1BYTE_KIND)
       return size + latin1_size_avx2(PyUnicode_1BYTE_DATA(text), start, stop);
     if (PyUnicode_KIND(text) == PyUnicode_2BYTE_KIND) {
@@ -1170,9 +1170,52 @@ invalid:
 
 /* Each step emits at most 15 literals followed by a six-byte escape. */
 #define ASCII_STEP_ROOM (15 + 6)
+#ifdef HAVE_JSON_AVX2
+/* Commit one 32-byte source vector at a time, leaving the bounded tail to
+   the existing loop. Each speculative copy can extend one vector ahead. */
+__attribute__((target("avx2")))
+static Py_ssize_t ascii_run_avx2(const unsigned char *src, Py_ssize_t n,
+                                  Py_ssize_t *offset, char *out, Py_ssize_t room) {
+  const Py_ssize_t lanes = 32;
+  Py_ssize_t i = *offset, used = 0;
+  const __m256i control = _mm256_set1_epi8(32);
+  const __m256i quote = _mm256_set1_epi8('"');
+  const __m256i backslash = _mm256_set1_epi8(92);
+  while (n - i >= 2 * lanes && room - used >= 7 * lanes) {
+    __m256i v = _mm256_loadu_si256((const __m256i *)(src + i));
+    unsigned mask = _mm256_movemask_epi8(_mm256_or_si256(
+        _mm256_cmpgt_epi8(control, v),
+        _mm256_or_si256(_mm256_cmpeq_epi8(v, quote), _mm256_cmpeq_epi8(v, backslash))));
+    _mm256_storeu_si256((__m256i *)(out + used), v);
+    Py_ssize_t stop = i + lanes;
+    if (mask) {
+      Py_ssize_t start = i;
+      do {
+        Py_ssize_t pos = start + __builtin_ctz(mask);
+        used += pos - i;
+        i = pos + 1;
+        used += write_escape(out + used, src[pos]);
+        mask &= mask - 1;
+        _mm256_storeu_si256((__m256i *)(out + used),
+                            _mm256_loadu_si256((const __m256i *)(src + i)));
+      } while (mask);
+    }
+    used += stop - i;
+    i = stop;
+  }
+  *offset = i;
+  return used;
+}
+#endif
+
 static inline Py_ssize_t ascii_run(const unsigned char *src, Py_ssize_t n,
                                    Py_ssize_t *offset, char *out, Py_ssize_t room) {
   Py_ssize_t i = *offset, used = 0;
+#ifdef HAVE_JSON_AVX2
+  if (n - i >= JSON_AVX2_MIN_CHARS &&
+      room >= JSON_AVX2_MIN_CHARS && __builtin_cpu_supports("avx2"))
+    used = ascii_run_avx2(src, n, &i, out, room);
+#endif
   while (i < n && room - used >= ASCII_STEP_ROOM) {
 #if defined(__SSE2__)
     /* Consume one mask per vector. After each escape a speculative copy
