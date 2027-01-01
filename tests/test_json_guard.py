@@ -1486,3 +1486,21 @@ def test_utf8_blocks_reports_sparse_surrogate_after_prior_block():
     assert next(blocks) == b"x" * 64
     with pytest.raises(UnicodeEncodeError):
         next(blocks)
+
+
+@pytest.mark.parametrize("unit", ["abc", '\x00\x0b\n\t"\\', "x" * 31 + "\n"])
+def test_long_ascii_upload_across_vector_and_output_boundaries(unit):
+    text = unit * 701
+    expected = msgspec.json.encode(text)
+    for width in (223, 224, 255, 256, 257, 511, 512, 513, 65536):
+        for pad in (0, 1, 31):
+            prefix = b"x" * pad
+            combined = prefix + expected
+            assert list(guard.json_utf8_blocks((prefix, text), width)) == [
+                combined[i : i + width] for i in range(0, len(combined), width)
+            ]
+    for start in (0, 1, 31, 32, 63):
+        assert (
+            guard.escape_ascii(text, start, len(text) - 1)
+            == msgspec.json.encode(text[start:-1])[1:-1]
+        )
