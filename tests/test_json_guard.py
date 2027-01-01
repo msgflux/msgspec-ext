@@ -1437,3 +1437,31 @@ def test_chatml_observer_flags_validate_and_decline():
             guard.project_chatml(base, None, bad)
         with pytest.raises(TypeError):
             guard.chatml_json_parts(base, 512, None, bad)
+
+
+@pytest.mark.parametrize(
+    "alphabet",
+    [
+        'abc\x00\x0b\n"\\',
+        'abcéÿ\x1f\t"\\',
+        'aé\u07ff\u0800中\u8000\uffff\x00\x0b\n"\\',
+        "日\u07ff\u0800\ud7ff\ue000\uffff",
+    ],
+)
+def test_json_size_long_strings_at_vector_boundaries(alphabet):
+    text = (alphabet * 400)[:1024]
+    for start in (0, 1, 15, 16, 31, 32, 63):
+        for length in (255, 256, 257, 287, 288, 289, 513):
+            stop = start + length
+            assert guard.json_string_size(text, start, stop) == (
+                len(msgspec.json.encode(text[start:stop])) - 2
+            )
+
+
+def test_json_size_long_bmp_surrogates():
+    text = "日" * 311 + "\ud800" + "é" * 320
+    assert guard.json_string_size(text, 0, len(text)) is None
+    for start, stop in ((0, 311), (312, len(text))):
+        assert guard.json_string_size(text, start, stop) == (
+            len(msgspec.json.encode(text[start:stop])) - 2
+        )

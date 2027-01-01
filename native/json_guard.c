@@ -4,6 +4,11 @@
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#if defined(__SSE2__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define HAVE_JSON_SIZE_AVX2 1
+#define JSON_SIZE_AVX2_MIN_CHARS 256
+#endif
 #define LIMIT 64
 #define WALK_BUDGET 65536
 #define TEXT_BUFFER 65536
@@ -801,6 +806,91 @@ static inline int copy_literals(__m128i v, char *out) {
 }
 #endif
 
+#ifdef HAVE_JSON_SIZE_AVX2
+/* Count escapes and the second UTF-8 byte for Latin-1 in 32 lanes. */
+__attribute__((target("avx2")))
+static inline __m256i latin1_extra_avx2(__m256i v) {
+  __m256i ctrl = _mm256_cmpeq_epi8(_mm256_min_epu8(v, _mm256_set1_epi8(31)), v);
+  __m256i offset = _mm256_sub_epi8(v, _mm256_set1_epi8(8));
+  __m256i short_range =
+      _mm256_cmpeq_epi8(_mm256_min_epu8(offset, _mm256_set1_epi8(5)), offset);
+  __m256i extended = _mm256_or_si256(_mm256_andnot_si256(short_range, ctrl),
+                                     _mm256_cmpeq_epi8(v, _mm256_set1_epi8(11)));
+  __m256i special = _mm256_or_si256(
+      _mm256_cmpgt_epi8(_mm256_set1_epi8(32), v),
+      _mm256_or_si256(_mm256_cmpeq_epi8(v, _mm256_set1_epi8('"')),
+                      _mm256_cmpeq_epi8(v, _mm256_set1_epi8(92))));
+  return _mm256_sub_epi8(_mm256_and_si256(extended, _mm256_set1_epi8(4)), special);
+}
+
+__attribute__((target("avx2")))
+static Py_ssize_t latin1_size_avx2(const Py_UCS1 *data, Py_ssize_t start,
+                                 Py_ssize_t stop) {
+  const __m256i zero = _mm256_setzero_si256();
+  __m256i totals = zero;
+  for (; stop - start >= 32; start += 32) {
+    __m256i v = _mm256_loadu_si256((const __m256i *)(data + start));
+    __m256i extra = latin1_extra_avx2(v);
+    totals = _mm256_add_epi64(totals, _mm256_sad_epu8(extra, zero));
+  }
+  uint64_t lanes[4];
+  _mm256_storeu_si256((__m256i *)lanes, totals);
+  Py_ssize_t extra = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+  for (; start < stop; start++) {
+    unsigned c = data[start];
+    extra += c < 128 ? escape_extra[c] : 1;
+  }
+  return extra;
+}
+
+/* Keep the ASCII case cheap in mostly ASCII strings stored as UCS-2. */
+__attribute__((target("avx2")))
+static Py_ssize_t bmp_size_avx2(const Py_UCS2 *data, Py_ssize_t start,
+                              Py_ssize_t stop) {
+  const __m256i zero = _mm256_setzero_si256();
+  const __m256i one = _mm256_set1_epi16(1);
+  const __m256i one_byte = _mm256_set1_epi8(1);
+  const __m256i cap = _mm256_set1_epi16(255);
+  const __m256i threshold = _mm256_set1_epi16(2047);
+  const __m256i mask = _mm256_set1_epi16((short)0xf800);
+  const __m256i surrogate = _mm256_set1_epi16((short)0xd800);
+  __m256i totals = zero;
+  for (; stop - start >= 32; start += 32) {
+    __m256i a = _mm256_loadu_si256((const __m256i *)(data + start));
+    __m256i b = _mm256_loadu_si256((const __m256i *)(data + start + 16));
+    /* Signed saturation maps high code points to zero or a high byte. */
+    __m256i ascii = _mm256_packus_epi16(a, b);
+    if (!_mm256_movemask_epi8(_mm256_cmpgt_epi8(one_byte, ascii))) {
+      totals = _mm256_add_epi64(totals, _mm256_sad_epu8(latin1_extra_avx2(ascii), zero));
+      continue;
+    }
+    if (_mm256_movemask_epi8(_mm256_or_si256(
+            _mm256_cmpeq_epi16(_mm256_and_si256(a, mask), surrogate),
+            _mm256_cmpeq_epi16(_mm256_and_si256(b, mask), surrogate))))
+      return -1;
+    /* Latin-1 counting covers two bytes. Add one for U+0800 and above. */
+    __m256i narrow = _mm256_packus_epi16(_mm256_min_epu16(a, cap),
+                                      _mm256_min_epu16(b, cap));
+    __m256i short_a = _mm256_cmpeq_epi16(_mm256_subs_epu16(a, threshold), zero);
+    __m256i short_b = _mm256_cmpeq_epi16(_mm256_subs_epu16(b, threshold), zero);
+    __m256i third = _mm256_packus_epi16(_mm256_andnot_si256(short_a, one),
+                                      _mm256_andnot_si256(short_b, one));
+    __m256i extra = _mm256_add_epi8(latin1_extra_avx2(narrow), third);
+    totals = _mm256_add_epi64(totals, _mm256_sad_epu8(extra, zero));
+  }
+  uint64_t lanes[4];
+  _mm256_storeu_si256((__m256i *)lanes, totals);
+  Py_ssize_t extra = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+  for (; start < stop; start++) {
+    unsigned c = data[start];
+    if (c >= 0xd800 && c <= 0xdfff)
+      return -1;
+    extra += c < 128 ? escape_extra[c] : 1 + (c >= 2048);
+  }
+  return extra;
+}
+#endif
+
 static inline int count_extra(Py_UCS4 c, Py_ssize_t *size) {
   if (c >= 0xd800 && c <= 0xdfff)
     return 0;
@@ -810,6 +900,16 @@ static inline int count_extra(Py_UCS4 c, Py_ssize_t *size) {
 
 static Py_ssize_t escaped_size(PyObject *text, Py_ssize_t start, Py_ssize_t stop) {
   Py_ssize_t size = stop - start;
+#ifdef HAVE_JSON_SIZE_AVX2
+  if (size >= JSON_SIZE_AVX2_MIN_CHARS && __builtin_cpu_supports("avx2")) {
+    if (PyUnicode_KIND(text) == PyUnicode_1BYTE_KIND)
+      return size + latin1_size_avx2(PyUnicode_1BYTE_DATA(text), start, stop);
+    if (PyUnicode_KIND(text) == PyUnicode_2BYTE_KIND) {
+      Py_ssize_t extra = bmp_size_avx2(PyUnicode_2BYTE_DATA(text), start, stop);
+      return extra < 0 ? -1 : size + extra;
+    }
+  }
+#endif
 #if defined(__SSE2__)
   /* One byte per character has already been counted. */
   int width = PyUnicode_KIND(text);
