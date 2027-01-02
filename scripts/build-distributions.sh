@@ -3,18 +3,21 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 dist="${1:-dist}"
-rm -rf "$dist"
-mkdir -p "$dist"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
-uv build --sdist --out-dir "$dist"
-sdist=$(find "$dist" -maxdepth 1 -name 'msgspec_ext-*.tar.gz' -print -quit)
+uv build --sdist --out-dir "$work"
+sdist=$(find "$work" -maxdepth 1 -name 'msgspec_ext-*.tar.gz' -print -quit)
 if [[ -z "$sdist" ]]; then
-    echo "missing source archive in $dist" >&2
+    echo "missing source archive in $work" >&2
     exit 1
 fi
 
 # macOS, Windows, and Linux ARM64 are explicit pure-Python packaging targets
 # until native wheels are built and tested for them.
-MSGSPEC_EXT_PURE=1 uv build --wheel "$sdist" --out-dir "$dist"
+MSGSPEC_EXT_PURE=1 uv build --wheel "$sdist" --out-dir "$work"
 
-bash scripts/build-native-wheels.sh "$dist"
+bash scripts/build-native-wheels.sh "$work"
+
+mkdir -p "$dist"
+cp "$work"/msgspec_ext-*.tar.gz "$work"/msgspec_ext-*.whl "$dist"/
