@@ -2,20 +2,23 @@ name: Release
 
 on:
   workflow_run:
-    workflows: ["Validate Release"]
+    workflows: ["CI"]
     types:
       - completed
     branches: [main]
 
 permissions:
+  actions: read
   contents: write
   id-token: write
 
 jobs:
   build-and-tag:
     name: Build and Tag
-    # Only run if validation succeeded and commit has RELEASE marker
+    # Only run after CI succeeds on a release commit pushed to main
     if: |
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.conclusion == 'success' &&
       contains(github.event.workflow_run.head_commit.message, 'RELEASE:')
     runs-on: ubuntu-latest
@@ -24,6 +27,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
         with:
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 2
 
       - name: Set up Python
@@ -74,19 +78,38 @@ jobs:
               sys.exit(1)
           EOF
 
+      - name: Validate release files
+        run: |
+          echo "🔒 Security Validation: Checking release commit files"
+          CHANGED_FILES=$(git diff --name-only HEAD~1 HEAD)
+          echo "Files changed in this commit:"
+          echo "$CHANGED_FILES"
+
+          UNAUTHORIZED_FILES=""
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            if [[ "$file" != "src/msgspec_ext/version.py" ]] && [[ "$file" != "CHANGELOG.md" ]]; then
+              UNAUTHORIZED_FILES="${UNAUTHORIZED_FILES}${file}\n"
+            fi
+          done <<< "$CHANGED_FILES"
+
+          if [ -n "$UNAUTHORIZED_FILES" ]; then
+            echo "❌ SECURITY ERROR: Unauthorized files modified in release commit!"
+            echo -e "$UNAUTHORIZED_FILES"
+            exit 1
+          fi
+          echo "✅ Release commit only modifies version.py and CHANGELOG.md"
+
       - name: Install dependencies
         run: uv sync --locked
 
-      - name: Build package
-        run: uv build
-      - name: Install SQLite extension headers
-        run: |
-          if [ ! -f /usr/include/sqlite3ext.h ]; then
-            sudo apt-get update
-            sudo apt-get install -y libsqlite3-dev
-          fi
-      - name: Build and test native Linux wheels
-        run: bash scripts/native-wheels.sh
+      - name: Download approved distribution
+        uses: actions/download-artifact@v8
+        with:
+          name: python-package-distributions
+          path: dist/
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Check package
         run: uv run twine check dist/*
@@ -100,26 +123,23 @@ jobs:
           git push origin "$VERSION"
           echo "✅ Created and pushed tag: $VERSION"
 
-      - name: Upload dist artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: python-package-distributions
-          path: dist/
-
   publish:
     name: Publish to PyPI
     needs: build-and-tag
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
+      actions: read
       id-token: write
 
     steps:
-      - name: Download dist artifacts
+      - name: Download approved distribution
         uses: actions/download-artifact@v8
         with:
           name: python-package-distributions
           path: dist/
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
@@ -134,6 +154,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Get version
         id: version

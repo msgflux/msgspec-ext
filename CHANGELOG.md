@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Accelerated `json_utf8_blocks` emission of long Latin-1 and wide Unicode strings by processing vector blocks instead of rescanning per code point.
+- Native `json_guard` compilation is now the default for supported Linux x86-64 CPython wheel builds. CI verifies installed native wheels for CPython 3.11 through 3.14 and free-threaded 3.14, and release publication reuses the tested artifacts.
 
 ## [0.19.0] - 2026-12-29
 

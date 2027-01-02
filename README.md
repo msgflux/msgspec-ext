@@ -46,10 +46,10 @@ uv add msgspec-ext
 
 ## Optional JSON guard
 
-Linux x86-64 wheels for CPython 3.11 through 3.14 and free-threaded CPython 3.14
-include a C
-predicate for callers that can reuse plain JSON trees. Other installations
-keep the universal wheel. Always provide a fallback.
+Wheel builds on Linux x86-64 for CPython 3.11 through 3.14 and free-threaded
+CPython 3.14 compile the native guard by default. macOS, Windows, and Linux
+ARM64 are explicit pure-Python packaging targets and keep the universal wheel
+until native wheels are built and tested there. Always provide a fallback.
 
 On CPython 3.14t, importing the native guard leaves the GIL disabled.
 Tree readers retain strong references to the immediate children of each
