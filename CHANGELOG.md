@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2027-01-01
+
 ### Added
 - Added optional native `json_guard.copy_plain_tree` and `same_plain_tree` for alias-free builtin history snapshots and exact structural comparison.
 - Added optional native `json_guard.json_tree_size` for counting compact JSON bytes without encoding supported plain trees.
@@ -305,7 +307,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bulk validation in C via msgspec (zero Python loops)
 - Cached encoders/decoders for repeated use
 
-[Unreleased]: https://github.com/msgflux/msgspec-ext/compare/v0.19.0...HEAD
+[Unreleased]: https://github.com/msgflux/msgspec-ext/compare/v0.20.0...HEAD
+[0.20.0]: https://github.com/msgflux/msgspec-ext/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/msgflux/msgspec-ext/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/msgflux/msgspec-ext/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/msgflux/msgspec-ext/compare/v0.16.0...v0.17.0
