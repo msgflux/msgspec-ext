@@ -3,6 +3,10 @@ name: CI
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
+    paths:
+      - 'src/msgspec_ext/version.py'
   workflow_dispatch:
 
 permissions:
@@ -82,16 +86,14 @@ jobs:
       - name: Install dependencies
         run: uv sync --group dev
 
-      - name: Build package
-        run: uv build
       - name: Install SQLite extension headers
         run: |
           if [ ! -f /usr/include/sqlite3ext.h ]; then
             sudo apt-get update
             sudo apt-get install -y libsqlite3-dev
           fi
-      - name: Build and test native Linux wheels
-        run: bash scripts/native-wheels.sh
+      - name: Build distributions
+        run: bash scripts/build-distributions.sh dist
 
       - name: Check package
         run: |
@@ -103,3 +105,29 @@ jobs:
         with:
           name: python-package-distributions
           path: dist/
+
+  native-wheels:
+    name: Native wheel (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    needs: [build]
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12', '3.13', '3.14', '3.14t']
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7.1.4
+        with:
+          version: "latest"
+
+      - name: Download distribution
+        uses: actions/download-artifact@v8
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Test installed native wheel
+        run: bash scripts/test-native-wheel.sh "${{ matrix.python-version }}" dist

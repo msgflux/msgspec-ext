@@ -40,6 +40,7 @@ echo "📋 Applying branch protection rules..."
 # - "Ruff Lint & Format"
 # - "Test Python 3.11/3.12/3.13"
 # - "Build distribution"
+# - "Native wheel (Python 3.11/3.12/3.13/3.14/3.14t)"
 #
 # GitHub combines these as "CI / Job Name"
 
@@ -57,7 +58,12 @@ gh api \
       {"context": "Test Python 3.11"},
       {"context": "Test Python 3.12"},
       {"context": "Test Python 3.13"},
-      {"context": "Build distribution"}
+      {"context": "Build distribution"},
+      {"context": "Native wheel (Python 3.11)"},
+      {"context": "Native wheel (Python 3.12)"},
+      {"context": "Native wheel (Python 3.13)"},
+      {"context": "Native wheel (Python 3.14)"},
+      {"context": "Native wheel (Python 3.14t)"}
     ]
   },
   "required_pull_request_reviews": {
@@ -88,6 +94,11 @@ echo "      - CI / Test Python 3.11"
 echo "      - CI / Test Python 3.12"
 echo "      - CI / Test Python 3.13"
 echo "      - CI / Build distribution"
+echo "      - CI / Native wheel (Python 3.11)"
+echo "      - CI / Native wheel (Python 3.12)"
+echo "      - CI / Native wheel (Python 3.13)"
+echo "      - CI / Native wheel (Python 3.14)"
+echo "      - CI / Native wheel (Python 3.14t)"
 echo "   ✅ Require branches to be up to date"
 echo "   ✅ Require linear history (no merge commits)"
 echo "   ✅ Require conversation resolution before merging"

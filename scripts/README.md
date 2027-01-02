@@ -2,6 +2,24 @@
 
 Automation scripts for msgspec-ext repository management.
 
+## Native Wheels
+
+```bash
+# Build sdist, universal fallback wheel, and native Linux wheels
+bash scripts/build-distributions.sh dist
+
+# Install one built native wheel in a clean environment and run native tests
+bash scripts/test-native-wheel.sh 3.12 dist
+
+# Build and verify every supported CPython version (3.11-3.14 and 3.14t)
+bash scripts/native-wheels.sh dist
+```
+
+Native builds are enabled by default on Linux x86-64 CPython and can be forced
+off with `MSGSPEC_EXT_PURE=1` for the universal fallback wheel. macOS, Windows,
+and Linux ARM64 are explicit pure-Python packaging targets until native wheels
+are built and tested there.
+
 ## Release Automation
 
 Automated script to bump version, update changelog, and create release PR.
